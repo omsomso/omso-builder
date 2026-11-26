@@ -82,7 +82,7 @@ python3 -m unittest discover -s tests
 The tests drive the API against temporary Git repositories and install only into
 staging folders (`--staging-root`). Python 3.9 (macOS's own `/usr/bin/python3`) and
 the Swift compiler from Xcode or its Command Line Tools are enough; there are no
-other dependencies. See [PROJECT_RULES](PROJECT_RULES.md) for the working rules.
+other dependencies.
 
 | Path | Contents |
 | --- | --- |
