@@ -237,6 +237,10 @@ struct BuilderView: View {
                     Button("Open /Applications/omso") { NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/omso")) }
                         .disabled(!FileManager.default.fileExists(atPath: "/Applications/omso"))
                     Spacer()
+                    if runner.canStop {
+                        Button("Stop") { runner.stop() }.disabled(runner.stopping)
+                            .help("Stop the build and its tests. Nothing is installed; the checkout's build outputs are kept.")
+                    }
                     Button("Preview") { start(preview: true) }.disabled(!buildable)
                     Button("Build & Install") { start(preview: false) }.buttonStyle(.borderedProminent).disabled(!buildable)
                 }
@@ -467,10 +471,18 @@ final class BuilderAppDelegate: NSObject, NSApplicationDelegate {
         defer { asking = false }
         if !sender.windows.contains(where: \.isVisible) { Self.showWindow?() }
         let alert = NSAlert()
-        alert.messageText = "A build or installation is still running."
-        alert.informativeText = "Wait for it to finish before quitting the builder. You can close the window meanwhile; "
-            + "the build keeps running and the Dock icon brings the window back."
-        alert.runModal()
+        let closing = "You can close the window meanwhile; the build keeps running and the Dock icon brings the window back."
+        if let runner = BuildRunner.active, runner.canStop {
+            alert.messageText = "A build is still running."
+            alert.informativeText = "Stop it and quit, or keep building. Stopping installs nothing. " + closing
+            alert.addButton(withTitle: "Keep Building")
+            alert.addButton(withTitle: "Stop Build and Quit")
+            if alert.runModal() == .alertSecondButtonReturn { runner.stop(thenQuit: true) }
+        } else {
+            alert.messageText = "A build or installation is still running."
+            alert.informativeText = "Wait for it to finish before quitting the builder. " + closing
+            alert.runModal()
+        }
         return .terminateCancel
     }
 }

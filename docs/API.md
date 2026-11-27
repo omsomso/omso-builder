@@ -71,6 +71,13 @@ after taking it. Other statuses: `previewed`, `failed` (with `exit_code` and
 tested, **not installed**. A successful build does not prove that a product works in
 a DAW or on a device.
 
+To stop a build, send the process `SIGTERM`. The builder ends the running job and
+everything it started (the job's process group gets `SIGTERM`, then `SIGKILL` after
+15 seconds), keeps the checkout's build outputs, removes the run's own `{run}` folder
+and answers `error.code: "stopped"` with exit status 143. Nothing is installed. A
+stop is acted on only while jobs run; once they have finished, the build completes
+as usual and an installation in progress always runs to the end.
+
 The `installation` object has `summary` (lines such as `Copy omso DAW.app to
 /Applications/omso`), `script` (the shell commands to run as root), `fingerprints`
 (path → SHA-256), `lock_path`, `post_install`, `refuse_if_exists`, `notes`,
@@ -95,9 +102,10 @@ that checkout fails with `busy`.
 Codes: `invalid_request`, `unsupported_version`, `unsupported_platform`,
 `source_unavailable`, `source_changed`, `unknown_product`, `busy`,
 `build_not_ready`, `workflow_failed`, `install_failed`, `provider_failed`,
-`request_failed`, `interrupted`. Exit status is 0 for success, 2 for invalid
-requests, the build's own nonzero code when a step fails, 130 when interrupted and 1
-otherwise. Check both the exit status and `ok`, and keep stderr for the log.
+`request_failed`, `interrupted`, `stopped`. Exit status is 0 for success, 2 for
+invalid requests, the build's own nonzero code when a step fails, 130 when
+interrupted, 143 when stopped and 1 otherwise. Check both the exit status and `ok`,
+and keep stderr for the log.
 
 ## Testing without installing
 

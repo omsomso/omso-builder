@@ -251,6 +251,7 @@ def main(argv=None):
                         help='Testing only: install into this folder without privileges instead of the system')
     args = parser.parse_args(argv)
     staging_root = str(args.staging_root.resolve()) if args.staging_root else None
+    builds.accept_stop()
     try:
         response, code = handle(json.load(sys.stdin), staging_root=staging_root)
     except RequestError as error:
@@ -262,5 +263,9 @@ def main(argv=None):
     except KeyboardInterrupt:
         code = 130
         response = dict(api_version=API_VERSION, ok=False, error=dict(code='interrupted', message='Interrupted.'))
+    except builds.Stopped:
+        code = 143
+        response = dict(api_version=API_VERSION, ok=False, error=dict(code='stopped', message='Stopped. Nothing was installed.'))
+        print('Stopped. Nothing was installed.', file=sys.stderr, flush=True)
     print(json.dumps(response), flush=True)
     return code

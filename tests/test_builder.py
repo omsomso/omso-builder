@@ -3,15 +3,18 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from omso_builder import installation, manifest as manifests  # noqa: E402
+from omso_builder import builds, installation, manifest as manifests  # noqa: E402
 
 API = ROOT / 'scripts/build-api.py'
 
@@ -65,6 +68,26 @@ PROVIDER_MANIFEST = dict(schema=1, name='Demo plugins', lock='build/.finder-buil
                          products=dict(file='catalog.json'),
                          options=[dict(id='wide', label='Wide', default=True, products=['Thing'])],
                          provider=dict(run=['python3', '{manifest}/provider.py']))
+
+
+def wait_for(condition, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError('Timed out waiting')
+        time.sleep(0.05)
+
+
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+# A step that starts a background process and waits; $1 receives that process's id.
+BACKGROUND_STEP = 'sleep 60 & echo $! > "$1"; wait'
 
 
 def git(root, *args):
@@ -204,6 +227,33 @@ class StepsFormTests(BuilderTestCase):
         self.assertEqual(response['status'], 'failed')
         self.assertEqual(response['error']['code'], 'workflow_failed')
         self.assertNotIn('installation', response)
+        self.assertEqual(self.api(dict(operation='ready'))['builds'], [])
+
+    def test_stop_ends_the_step_and_what_it_started(self):
+        marker = self.base / 'background.pid'
+        product = dict(STEPS_MANIFEST['products'][0], steps=[
+            dict(name='Build', run=['/bin/sh', '-c', BACKGROUND_STEP, 'sh', str(marker)]),
+            dict(name='Never reached', run=['/usr/bin/touch', str(self.base / 'reached')])])
+        (self.root / 'omso-build.json').write_text(json.dumps(dict(STEPS_MANIFEST, products=[product])))
+        request = self.base / 'request.json'
+        request.write_text(json.dumps(dict(api_version=2, operation='build', source_dir=str(self.root), products=['Demo'])))
+        started = time.monotonic()
+        with request.open() as stdin:
+            api = subprocess.Popen([sys.executable, str(API), '--staging-root', str(self.staging)], stdin=stdin,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.environment)
+            wait_for(lambda: marker.is_file() and marker.read_text().strip())
+            background = int(marker.read_text())
+            api.send_signal(signal.SIGTERM)
+            output, log = api.communicate(timeout=60)
+        self.assertEqual(api.returncode, 143, log)
+        self.assertEqual(json.loads(output)['error']['code'], 'stopped')
+        self.assertLess(time.monotonic() - started, builds.STOP_GRACE, 'The step ended on SIGTERM, without the kill')
+        wait_for(lambda: gone(background), 5)
+        self.assertIn('Stopping Demo: Build', log)
+        self.assertFalse((self.base / 'reached').exists())
+        self.assertEqual(list(self.root.glob(builds.RUNS + '/*')), [], 'The run folder is removed')
+        with (self.root / 'build/.omso-builder.lock').open('a') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the checkout is free again
         self.assertEqual(self.api(dict(operation='ready'))['builds'], [])
 
     def test_changed_source_and_unknown_product_are_rejected(self):
@@ -393,6 +443,19 @@ class InstallationPolicyTests(unittest.TestCase):
         os.remove(bundle / 'Contents/Link')
         os.symlink('Other', bundle / 'Contents/Link')
         self.assertNotEqual(first, installation.tree_digest(bundle))
+
+
+class StopTests(unittest.TestCase):
+    def test_a_job_that_ignores_the_stop_is_killed_with_what_it_started(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / 'background.pid'
+            child = subprocess.Popen(['/bin/sh', '-c', 'trap "" TERM; ' + BACKGROUND_STEP, 'sh', str(marker)],
+                                     start_new_session=True)
+            wait_for(lambda: marker.is_file() and marker.read_text().strip())
+            with mock.patch.object(builds, 'STOP_GRACE', 0.5):
+                builds._end(child)
+            self.assertEqual(child.returncode, -signal.SIGKILL)
+            wait_for(lambda: gone(int(marker.read_text())), 5)
 
 
 class ManifestTests(unittest.TestCase):

@@ -30,10 +30,13 @@ may not contain `..`.
 ## Steps form
 
 The builder runs each selected product's steps in order, in the source checkout,
-and stops at the first failure. When all pass, it records a receipt with a digest of
-each bundle to install (`build/omso-builder/ready/`); the build is then listed under
-**Ready to install** until a bundle changes. Installing copies each bundle into its
-destination.
+and stops at the first failure. Each step (and each provider job) runs in its own
+process group: when the user stops a build, the group gets `SIGTERM`, then `SIGKILL`
+after 15 seconds, so a step should leave its outputs safe to build on when it ends
+on `SIGTERM`, as `cmake`, `ninja` and `xcodebuild` do. When all pass, it records a
+receipt with a digest of each bundle to install (`build/omso-builder/ready/`); the
+build is then listed under **Ready to install** until a bundle changes. Installing
+copies each bundle into its destination.
 
 ```json
 {

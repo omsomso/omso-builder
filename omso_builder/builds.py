@@ -7,12 +7,17 @@ are unchanged.
 
 Provider form: the repository's script returns jobs, the installation and its
 ready builds (protocol 1, docs/MANIFEST.md). The builder runs the jobs.
+
+Stopping: SIGTERM to the builder ends the running job and everything it started
+(its process group) and raises Stopped. Installation is never interrupted.
 """
 import json
 import os
 from pathlib import Path
 import secrets
 import shlex
+import shutil
+import signal
 import subprocess
 import time
 
@@ -21,6 +26,52 @@ from . import installation, manifest as manifests
 RECEIPTS = 'build/omso-builder/ready'
 RUNS = 'build/omso-builder/runs'
 PROTOCOL = 1
+STOP_GRACE = 15  # seconds a stopped job has to exit before it is killed
+
+
+class Stopped(BaseException):
+    """The builder was asked to stop. Like KeyboardInterrupt, not an Exception."""
+
+
+_stop = dict(requested=False)
+
+
+def _on_stop(signum, frame):
+    _stop['requested'] = True
+
+
+def accept_stop():
+    """SIGTERM asks the builder to stop. It is acted on only between jobs and while
+    waiting for one, so a job is never left running unseen and installation is never
+    interrupted."""
+    signal.signal(signal.SIGTERM, _on_stop)
+
+
+def _check_stop():
+    if _stop['requested']:
+        raise Stopped()
+
+
+def _wait(child):
+    while True:
+        try:
+            return child.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            _check_stop()
+
+
+def _end(child):
+    """Stop a job and everything it started: its process group gets SIGTERM, then SIGKILL."""
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        child.wait(timeout=STOP_GRACE)
+    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+        pass
+    try:
+        os.killpg(child.pid, signal.SIGKILL)  # anything still left in the group
+    except (ProcessLookupError, PermissionError):
+        pass
+    child.wait()
 
 
 class ProviderError(RuntimeError):
@@ -101,18 +152,34 @@ def execute(planned, preview, log):
         return 0
     if planned['run_dir']:
         Path(planned['run_dir'], 'tmp').mkdir(parents=True)
-    for job in planned['jobs']:
-        print(f'\n== {job["name"]}\n+ {shlex.join(job["run"])}', file=log, flush=True)
-        started = time.monotonic()
-        try:
-            code = subprocess.run(job['run'], cwd=job['cwd'], env=installation.environment(job['env']),
-                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log).returncode
-        except OSError as error:
-            print(f'Could not start {job["run"][0]}: {error}', file=log, flush=True)
-            code = 127
-        print(f'Step elapsed: {round(time.monotonic() - started)} seconds (exit {code}).', file=log, flush=True)
-        if code:
-            return code if code > 0 else 128 - code
+    try:
+        for job in planned['jobs']:
+            _check_stop()
+            print(f'\n== {job["name"]}\n+ {shlex.join(job["run"])}', file=log, flush=True)
+            started = time.monotonic()
+            try:
+                # Its own process group, so a stop reaches everything the job starts.
+                child = subprocess.Popen(job['run'], cwd=job['cwd'], env=installation.environment(job['env']),
+                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+            except OSError as error:
+                print(f'Could not start {job["run"][0]}: {error}', file=log, flush=True)
+                code = 127
+            else:
+                try:
+                    code = _wait(child)
+                except BaseException:
+                    print(f'\nStopping {job["name"]}…', file=log, flush=True)
+                    _end(child)
+                    print(f'Stopped after {round(time.monotonic() - started)} seconds.', file=log, flush=True)
+                    raise
+            print(f'Step elapsed: {round(time.monotonic() - started)} seconds (exit {code}).', file=log, flush=True)
+            if code:
+                return code if code > 0 else 128 - code
+    except BaseException:
+        # A stopped run's own folder is of no use; the checkout's build outputs stay.
+        if planned['run_dir']:
+            shutil.rmtree(planned['run_dir'], ignore_errors=True)
+        raise
     return 0
 
 

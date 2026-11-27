@@ -37,7 +37,7 @@ struct Installation: Decodable {
 }
 
 private struct BuilderResponse: Decodable {
-    struct Failure: Decodable { let message: String }
+    struct Failure: Decodable { let code: String?; let message: String }
     let ok: Bool
     let status: String?
     let error: Failure?
@@ -46,7 +46,14 @@ private struct BuilderResponse: Decodable {
 
 final class BuildRunner: ObservableObject {
     static var isBusy = false
+    /// The runner of the latest build, for the quit dialog.
+    static weak var active: BuildRunner?
     @Published var running = false { didSet { Self.isBusy = running } }
+    /// A build can be stopped while its steps run; installation cannot.
+    @Published private(set) var canStop = false
+    @Published private(set) var stopping = false
+    private var current: Process?
+    private var quitWhenStopped = false
     @Published var log = "Build progress will appear here."
     @Published var message = "Close apps that use the products before installing."
     @Published var failure = false
@@ -83,6 +90,10 @@ final class BuildRunner: ObservableObject {
         let exitCode = try process(["/bin/echo", "fixture progress"], report: { output += $0 })
         precondition(exitCode == 0)
         precondition(output.contains("fixture progress"))
+        // Stopping signals the running process (the builder core then ends its job).
+        var launched: Process?
+        let stoppedCode = try process(["/bin/sleep", "30"], started: { launched = $0; $0.terminate() }, report: { _ in })
+        precondition(launched != nil && launched?.terminationReason == .uncaughtSignal && stoppedCode == SIGTERM)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("build/Demo.app/Contents/Info.plist")
@@ -126,7 +137,7 @@ final class BuildRunner: ObservableObject {
     }
 
     static func process(_ command: [String], input: Data? = nil, output: URL? = nil,
-                        report: @escaping (String) -> Void) throws -> Int32 {
+                        started: ((Process) -> Void)? = nil, report: @escaping (String) -> Void) throws -> Int32 {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: command[0])
         process.arguments = Array(command.dropFirst())
@@ -146,6 +157,7 @@ final class BuildRunner: ObservableObject {
         let stdin = Pipe()
         process.standardInput = stdin
         try process.run()
+        started?(process)
         if let input { try stdin.fileHandleForWriting.write(contentsOf: input) }
         try stdin.fileHandleForWriting.close()
         var pending = Data()
@@ -168,8 +180,34 @@ final class BuildRunner: ObservableObject {
         return url
     }
 
+    /// Asks the builder core to stop: it ends the running step and everything that step
+    /// started, keeps the checkout's build outputs and installs nothing.
+    func stop(thenQuit: Bool = false) {
+        guard canStop, let current, current.isRunning else { return }
+        quitWhenStopped = quitWhenStopped || thenQuit
+        guard !stopping else { return }
+        stopping = true
+        message = "Stopping the build…"
+        note("\nStop requested.\n")
+        current.terminate()
+    }
+
+    /// Clears the finished build process; returns whether a stop had been requested.
+    private func ended() -> Bool {
+        let stopped = stopping
+        current = nil; canStop = false; stopping = false
+        return stopped
+    }
+
+    private func quitIfAsked() {
+        guard quitWhenStopped else { return }
+        quitWhenStopped = false
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
+
     func start(builder: Builder, source: BuildSource, selected: Set<String>, options: [String: Bool], preview: Bool) {
         guard !running else { return }
+        Self.active = self
         do {
             let input = try builder.request(source: source, selected: selected, options: options, preview: preview)
             let logURL = try newLog(builder: builder)
@@ -181,13 +219,21 @@ final class BuildRunner: ObservableObject {
                 do {
                     let file = try FileHandle(forWritingTo: logURL)
                     defer { try? file.close() }
-                    let code = try Self.process([Builder.python, builder.api.path], input: input, output: responseURL) { text in
+                    let code = try Self.process([Builder.python, builder.api.path], input: input, output: responseURL,
+                                                started: { process in DispatchQueue.main.async { self.current = process; self.canStop = true } }) { text in
                         try? file.write(contentsOf: Data(text.utf8))
                         DispatchQueue.main.async { self.append(text) }
                     }
                     let response = try JSONDecoder().decode(BuilderResponse.self, from: Data(contentsOf: responseURL))
                     DispatchQueue.main.async {
+                        let stopRequested = self.ended()
+                        defer { if stopRequested { self.quitIfAsked() } }
                         self.note("\nWorkflow elapsed: \(Int(Date().timeIntervalSince(started))) seconds.\n")
+                        if response.error?.code == "stopped" {
+                            self.running = false
+                            self.message = "Build stopped. Nothing was installed."
+                            return
+                        }
                         guard code == 0 && response.ok else {
                             self.running = false; self.failure = true
                             self.message = response.error?.message ?? "Build did not complete. See the log."
@@ -199,7 +245,13 @@ final class BuildRunner: ObservableObject {
                         } else if response.status == "awaiting_install", let installation = response.installation {
                             self.pending = (installation, source)
                             self.running = false; self.canInstall = true
-                            self.install()
+                            if stopRequested {
+                                self.message = "The build finished before it could stop, so it was not installed. "
+                                    + "Install it with Retry installation or under Ready to install."
+                                self.note(self.message + "\n")
+                            } else {
+                                self.install()
+                            }
                         } else {
                             self.running = false; self.failure = true
                             self.message = "Unexpected builder result; installation was not started."
@@ -207,6 +259,13 @@ final class BuildRunner: ObservableObject {
                     }
                 } catch {
                     DispatchQueue.main.async {
+                        // Stopped before the builder core could answer (it was still starting).
+                        if self.ended() {
+                            self.running = false; self.message = "Build stopped. Nothing was installed."
+                            self.note(self.message + "\n")
+                            self.quitIfAsked()
+                            return
+                        }
                         self.running = false; self.failure = true; self.message = error.localizedDescription
                         self.note("\n" + error.localizedDescription + "\n")
                     }
