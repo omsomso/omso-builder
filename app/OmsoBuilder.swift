@@ -168,6 +168,7 @@ struct BuilderView: View {
     @StateObject private var ready = ReadyBuildStore()
     @State private var checking = false
     @State private var loadGeneration = 0
+    @Environment(\.openWindow) private var openWindow
 
     private var repository: Repository? { repositories.first { $0.path == repositoryPath } }
     private var sources: [BuildSource] { repository?.sources ?? [] }
@@ -271,7 +272,10 @@ struct BuilderView: View {
         }.padding(24).frame(minWidth: 980, idealWidth: 1060, minHeight: 820)
             .onChange(of: repositoryPath) { path in switchRepository(path) }
             .onChange(of: sourcePath) { _ in selected.formIntersection(Set(products)) }
-            .onAppear { if let repository { pulls.refresh(root: repository.root) }; ready.refresh(builder: builder) }
+            .onAppear {
+                BuilderAppDelegate.showWindow = { openWindow(id: "builder") }
+                if let repository { pulls.refresh(root: repository.root) }; ready.refresh(builder: builder)
+            }
             .onChange(of: runner.running) { running in if !running { ready.refresh(builder: builder) } }
             // Commits, merges and branch switches happen while the app stays open; keep the display current.
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -443,11 +447,29 @@ struct BuilderView: View {
 }
 
 final class BuilderAppDelegate: NSObject, NSApplicationDelegate {
+    /// Brings the builder window back; set by the window's view.
+    static var showWindow: (() -> Void)?
+    private var asking = false
+
+    /// Closing the window during a build keeps the app and the build running; the
+    /// Dock icon brings the window back. Quitting then would ask again every time
+    /// the alert closed, because each closing alert counts as the last window.
+    static func quitsAfterLastWindow(busy: Bool) -> Bool { !busy }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        Self.quitsAfterLastWindow(busy: BuildRunner.isBusy)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard BuildRunner.isBusy else { return .terminateNow }
+        guard !asking else { return .terminateCancel }
+        asking = true
+        defer { asking = false }
+        if !sender.windows.contains(where: \.isVisible) { Self.showWindow?() }
         let alert = NSAlert()
         alert.messageText = "A build or installation is still running."
-        alert.informativeText = "Wait for it to finish before quitting the builder."
+        alert.informativeText = "Wait for it to finish before quitting the builder. You can close the window meanwhile; "
+            + "the build keeps running and the Dock icon brings the window back."
         alert.runModal()
         return .terminateCancel
     }
@@ -456,6 +478,8 @@ final class BuilderAppDelegate: NSObject, NSApplicationDelegate {
 enum SelfTest {
     static func run(builder: Builder) throws {
         try BuildRunner.selfTest()
+        precondition(!BuilderAppDelegate.quitsAfterLastWindow(busy: true), "Closing the window must not quit a running build")
+        precondition(BuilderAppDelegate.quitsAfterLastWindow(busy: false))
         struct Listed: Decodable { let ok: Bool; let repositories: [[String: String]]? }
         let listed = try JSONDecoder().decode(Listed.self, from: builder.call(["api_version": 2, "operation": "repositories"]))
         precondition(listed.ok, "The builder API did not answer")

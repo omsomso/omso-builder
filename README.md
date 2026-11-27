@@ -39,7 +39,9 @@ build, test and install steps in an `omso-build.json` ([MANIFEST](docs/MANIFEST.
    click **Build & Install**. **Preview** shows the commands without building.
    The live log shows each step. When the build and tests pass, approve the macOS
    dialog to install. If you cancel it, **Retry installation** reuses the tested
-   build. Close the DAW (or the app being replaced) first.
+   build. Close the DAW (or the app being replaced) first. The builder cannot quit
+   while a build or installation runs. Closing its window keeps the build running;
+   click the Dock icon to bring the window back.
 
 **Ready to install** lists finished, tested builds from every repository, including
 builds left by agents or other sessions whose installation was not completed. Each
