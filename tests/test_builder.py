@@ -169,7 +169,13 @@ class StepsFormTests(BuilderTestCase):
         self.assertIn('Preview only', response['_log'])
         self.assertFalse((self.root / 'build/out').exists())
 
-    def test_build_install_ready_and_rebuild_invalidation(self):
+    def kept(self, build_id):
+        return self.root / builds.RECEIPTS / build_id / 'Demo.app'
+
+    def kept_folders(self):
+        return sorted(path.name for path in (self.root / builds.RECEIPTS).iterdir() if path.is_dir())
+
+    def test_build_install_ready_and_a_later_plain_rebuild(self):
         head = git(self.root, 'rev-parse', 'HEAD')
         response = self.api(dict(operation='build', source_dir=str(self.root), products=['Demo'],
                                  expected_head=head, expected_branch='main'))
@@ -178,7 +184,6 @@ class StepsFormTests(BuilderTestCase):
         self.assertEqual(prepared['summary'], ['Copy Demo.app to /Applications/omso'])
         self.assertIn('/usr/bin/ditto', prepared['script'])
         self.assertEqual(prepared['lock_path'], str(self.root / 'build/.omso-builder.lock'))
-        self.assertIn(str(self.root / 'build/out/Demo.app/Contents/MacOS/Demo'), prepared['fingerprints'])
         self.assertTrue(list((self.root / 'build/omso-builder/runs').glob('*/smoke')))
 
         ready = self.api(dict(operation='ready'))['builds']
@@ -187,21 +192,87 @@ class StepsFormTests(BuilderTestCase):
         self.assertEqual((build['id'], build['products'], build['installed'], build['configuration']),
                          ('Demo', ['Demo'], [], 'Release'))
         self.assertEqual(build['repository']['name'], 'Demo app')
+        # The tested bundle is installed from the builder's own copy, not from the checkout's build folder.
+        kept = self.kept(build['build_id'])
+        self.assertEqual((kept / 'Contents/MacOS/Demo').read_text(), 'v1')
+        self.assertEqual(list(prepared['fingerprints']), [str(kept / 'Contents/Info.plist'),
+                                                           str(kept / 'Contents/MacOS/Demo')])
+        receipt = json.loads((self.root / builds.RECEIPTS / 'Demo.json').read_text())
+        self.assertEqual(receipt['copies'][0]['from'], str(self.root / 'build/out/Demo.app'))
 
+        # A later plain rebuild in the checkout (an agent's ./build.sh, say) leaves the tested build ready.
+        (self.root / 'version.txt').write_text('v2')
+        subprocess.run(['python3', '-c', MAKE_APP], cwd=self.root, check=True)
+        self.assertEqual([item['build_id'] for item in self.api(dict(operation='ready'))['builds']],
+                         [build['build_id']])
         installed = self.api(dict(operation='install', source_dir=str(self.root), build=build['id'],
                                   build_id=build['build_id'], install_mode='sudo'))
         self.assertEqual(installed['status'], 'completed', installed['_log'])
         app = self.staging / 'Applications/omso/Demo.app/Contents/MacOS/Demo'
         self.assertEqual(app.read_text(), 'v1')
         self.assertEqual(self.api(dict(operation='ready'))['builds'][0]['installed'], ['Demo'])
+        app.write_text('replaced')  # another version installed since: no longer marked installed
+        self.assertEqual(self.api(dict(operation='ready'))['builds'][0]['installed'], [])
 
-        # A later plain rebuild changes the bundle: the old receipt no longer counts as ready.
-        (self.root / 'version.txt').write_text('v2')
-        subprocess.run(['python3', '-c', MAKE_APP], cwd=self.root, check=True)
+        # A change to the kept copy itself takes the build off the list.
+        (kept / 'Contents/MacOS/Demo').write_text('tampered')
         self.assertEqual(self.api(dict(operation='ready'))['builds'], [])
         failed = self.api(dict(operation='install', source_dir=str(self.root), build=build['id'],
                                build_id=build['build_id']), expect=1)
         self.assertEqual(failed['error']['code'], 'build_not_ready')
+
+    def test_a_new_build_replaces_the_kept_copy_and_a_failed_one_keeps_it(self):
+        self.api(dict(operation='build', source_dir=str(self.root), products=['Demo']))
+        first_id = self.api(dict(operation='ready'))['builds'][0]['build_id']
+        (self.root / builds.RECEIPTS / '0123456789abcdef').mkdir()  # left by an interrupted build
+        (self.root / builds.RECEIPTS / 'notes').mkdir()  # not the builder's: kept
+        (self.root / 'version.txt').write_text('v2')
+        second = self.api(dict(operation='build', source_dir=str(self.root), products=['Demo']))
+        self.assertEqual(second['status'], 'awaiting_install', second['_log'])
+        ready = self.api(dict(operation='ready'))['builds']
+        self.assertEqual(len(ready), 1)
+        second_id = ready[0]['build_id']
+        self.assertNotEqual(first_id, second_id)
+        self.assertEqual(self.kept_folders(), sorted([second_id, 'notes']))
+        self.assertEqual((self.kept(second_id) / 'Contents/MacOS/Demo').read_text(), 'v2')
+
+        # A failing build leaves the last tested build ready and installable.
+        (self.root / 'version.txt').unlink()
+        self.api(dict(operation='build', source_dir=str(self.root), products=['Demo']), expect=1)
+        self.assertEqual([item['build_id'] for item in self.api(dict(operation='ready'))['builds']], [second_id])
+        self.assertEqual(self.kept_folders(), sorted([second_id, 'notes']))
+
+    def test_a_build_of_more_products_replaces_the_receipts_it_covers(self):
+        other = dict(STEPS_MANIFEST['products'][0], name='Other', steps=[dict(name='Build', run=[
+            'python3', '-c', MAKE_APP.replace('Demo', 'Other')])], install=[
+            dict(copy='build/out/Other.app', to='/Applications/omso')])
+        (self.root / 'omso-build.json').write_text(json.dumps(dict(
+            STEPS_MANIFEST, products=STEPS_MANIFEST['products'] + [other])))
+
+        def listed():
+            return sorted((build['id'], build['build_id']) for build in self.api(dict(operation='ready'))['builds'])
+        self.api(dict(operation='build', source_dir=str(self.root), products=['Demo']))
+        self.api(dict(operation='build', source_dir=str(self.root), products=['Other']))
+        self.assertEqual([item[0] for item in listed()], ['Demo', 'Other'])
+        self.api(dict(operation='build', source_dir=str(self.root), products=['Demo', 'Other']))
+        both = listed()
+        self.assertEqual([item[0] for item in both], ['Demo+Other'])
+        self.assertEqual(self.kept_folders(), [both[0][1]])
+        # A build of fewer products keeps the larger build: it still has the only tested Demo.
+        self.api(dict(operation='build', source_dir=str(self.root), products=['Other']))
+        self.assertEqual([item[0] for item in listed()], ['Demo+Other', 'Other'])
+        self.assertEqual(len(self.kept_folders()), 2)
+
+    def test_a_bundle_outside_the_checkout_is_not_kept(self):
+        outside = self.base / 'Outside.app/Contents'
+        outside.mkdir(parents=True)
+        (outside / 'Info.plist').write_text('plist')
+        product = dict(STEPS_MANIFEST['products'][0], steps=[dict(name='Link', run=[
+            'python3', '-c', f'import os; os.makedirs("build/out"); os.symlink({str(outside.parent)!r}, "build/out/Demo.app")'])])
+        (self.root / 'omso-build.json').write_text(json.dumps(dict(STEPS_MANIFEST, products=[product])))
+        response = self.api(dict(operation='build', source_dir=str(self.root), products=['Demo']), expect=1)
+        self.assertEqual(response['error']['code'], 'install_failed')
+        self.assertFalse((self.root / builds.RECEIPTS).exists())
 
     def test_build_then_sudo_mode_installs_in_staging(self):
         response = self.api(dict(operation='build', source_dir=str(self.root), products=['Demo'], install_mode='sudo'))

@@ -33,10 +33,19 @@ The builder runs each selected product's steps in order, in the source checkout,
 and stops at the first failure. Each step (and each provider job) runs in its own
 process group: when the user stops a build, the group gets `SIGTERM`, then `SIGKILL`
 after 15 seconds, so a step should leave its outputs safe to build on when it ends
-on `SIGTERM`, as `cmake`, `ninja` and `xcodebuild` do. When all pass, it records a
-receipt with a digest of each bundle to install (`build/omso-builder/ready/`); the
-build is then listed under **Ready to install** until a bundle changes. Installing
-copies each bundle into its destination.
+on `SIGTERM`, as `cmake`, `ninja` and `xcodebuild` do.
+
+When all pass, the builder keeps its own copy of each bundle to install in
+`build/omso-builder/ready/<build_id>/` and records a receipt with a digest of each
+copy (`build/omso-builder/ready/<id>.json`). The build is then listed under **Ready
+to install**, and installed from those copies, until a copy changes or is deleted:
+later builds, test runs or edits in the checkout do not affect it, and a failed
+build leaves it in place. A newer successful build of the same products replaces
+it, as does one of more products that include all of them; its copies are then
+removed. The copies are APFS clones, so they take no extra space until the
+checkout's bundles are rebuilt, and then about one bundle's size per ready build.
+Deleting the checkout's `build/` folder removes them with the other outputs.
+Installing copies each kept bundle into its destination.
 
 ```json
 {
@@ -132,5 +141,7 @@ Whatever a manifest or provider asks, installation is limited to:
 - sources inside the selected checkout (symlinks may not escape it).
 
 The files are fingerprinted right after the build and checked again, under the lock,
-immediately before installation; any change requires a rebuild. A copy replaces the
-installed bundle only after the new copy is complete.
+immediately before installation; any change requires a rebuild. In the steps form,
+the built bundles are checked against these rules before they are kept, and the
+kept copies are what is fingerprinted and installed. A copy replaces the installed
+bundle only after the new copy is complete.

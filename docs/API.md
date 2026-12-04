@@ -90,7 +90,10 @@ fingerprint and refusal, run `script` with administrator rights, then run each
 `{"api_version":2,"operation":"ready"}` lists finished, tested builds in all
 sources: `builds` of `{repository: {path, name}, source, id, build_id, products,
 configuration, version, revision, dirty, created, installed, installer_running}`,
-plus `problems` (repositories whose ready builds could not be listed).
+plus `problems` (repositories whose ready builds could not be listed). A steps-form
+build is installed from the builder's own copy of its bundles, so it stays listed
+after later builds in its checkout until a newer build of its products replaces it
+([MANIFEST](MANIFEST.md)).
 
 `{"api_version":2,"operation":"install","source_dir":"…","build":"<id>","build_id":"<build_id>"}`
 prepares that build's installation without rebuilding (`install_mode` as above).

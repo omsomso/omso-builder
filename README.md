@@ -48,8 +48,13 @@ build, test and install steps in an `omso-build.json` ([MANIFEST](docs/MANIFEST.
 **Ready to install** lists finished, tested builds from every repository, including
 builds left by agents or other sessions whose installation was not completed. Each
 row shows the branch, its products, the repository and whether it is a Debug build;
-**Install** installs it without rebuilding. A build drops off the list once its files
-change.
+**Install** installs it without rebuilding. For repositories that list their steps
+(all but VSTS), omso Builder keeps its own copy of each tested bundle in the
+checkout's `build/omso-builder/ready/`, so later builds, test runs or a failed build
+in that checkout do not take the tested build off the list; the next successful
+build of the same products replaces it. The copies are APFS clones: they use no
+extra space until the checkout's bundle is rebuilt, then about one bundle's size
+each. VSTS's own build script decides which of its builds are listed.
 
 A checkout without its own `omso-build.json` (for example a VSTS branch older than
 the manifest) is built with the repository's main checkout's manifest. Set a different one with `tooling` in the repository

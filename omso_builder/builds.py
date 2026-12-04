@@ -1,9 +1,12 @@
 """Planning, running and finishing builds for both manifest forms.
 
 Steps form: the builder runs each selected product's steps in the source
-checkout, then records a receipt (build/omso-builder/ready/) holding a digest of
-every bundle to install. The receipt marks a ready build while those bundles
-are unchanged.
+checkout, then keeps its own copy of every bundle to install
+(build/omso-builder/ready/<build_id>/, APFS clones where possible) and records a
+receipt (build/omso-builder/ready/<id>.json) holding a digest of each copy. The
+receipt marks a ready build while those copies are unchanged, so a later build or
+test run in the checkout does not take the tested build off the list. A new
+receipt replaces the older ones it covers, and copies no receipt uses are removed.
 
 Provider form: the repository's script returns jobs, the installation and its
 ready builds (protocol 1, docs/MANIFEST.md). The builder runs the jobs.
@@ -14,6 +17,7 @@ Stopping: SIGTERM to the builder ends the running job and everything it started
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -24,6 +28,7 @@ import time
 from . import installation, manifest as manifests
 
 RECEIPTS = 'build/omso-builder/ready'
+KEPT = re.compile(r'^[0-9a-f]{16}$')  # a kept copies folder: RECEIPTS/<build_id>
 RUNS = 'build/omso-builder/runs'
 PROTOCOL = 1
 STOP_GRACE = 15  # seconds a stopped job has to exit before it is killed
@@ -192,26 +197,92 @@ def _receipt_id(products):
     return '+'.join(sorted(products)).replace('/', '_')
 
 
+def _actions(copies):
+    return dict(actions=[dict(copy=item['copy'], to=item['to']) for item in copies])
+
+
+def _keep(copies, folder):
+    """Copy each built bundle into folder and return the copies to install, with digests.
+
+    A bundle listed by several products is kept once. ditto keeps symlinks, modes and
+    extended attributes (code signatures) as the installation does, and clones files
+    on APFS, so a copy takes no space until the checkout's bundle is rebuilt.
+    """
+    folder.mkdir(parents=True)
+    kept, by_bundle = [], {}
+    for item in copies:
+        if item['copy'] not in by_bundle:
+            bundle = Path(item['copy'])
+            target = folder / bundle.name
+            if target.exists():
+                raise installation.InstallationError(f'Two different bundles are named {bundle.name}.')
+            before = installation.tree_digest(bundle)
+            result = subprocess.run(['/usr/bin/ditto', '--clone', str(bundle), str(target)],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if result.returncode:
+                raise installation.InstallationError(
+                    f'Could not keep a copy of {bundle.name}: {result.stderr.strip()[-300:]}')
+            digest = installation.tree_digest(target)
+            if digest != before:
+                raise installation.InstallationError(f'{bundle.name} changed while it was kept. Build again.')
+            by_bundle[item['copy']] = dict(copy=str(target), digest=digest)
+        kept.append(dict(item, **{'from': item['copy']}, **by_bundle[item['copy']]))
+    return kept
+
+
+def _prune(folder, receipt):
+    """Remove the receipts the new one covers (all their products were rebuilt) and
+    every kept copies folder that no remaining receipt uses (including leftovers of
+    an interrupted build)."""
+    used = {receipt['build_id']}
+    for file in folder.glob('*.json'):
+        if file.name.startswith('.') or file.stem == receipt['id']:
+            continue
+        try:
+            other = json.loads(file.read_text())
+            covered = set(other['products']) <= set(receipt['products'])
+            build_id = other['build_id']
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # never listed as ready; its copies, if any, go below
+        if covered:
+            file.unlink()
+        else:
+            used.add(build_id)
+    for entry in folder.iterdir():
+        if KEPT.match(entry.name) and entry.name not in used and entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+
+
 def finish(source, manifest, planned, products, options):
-    """After a successful run: the prepared installation (and, for steps, its receipt)."""
+    """After a successful run: the prepared installation (and, for steps, its kept copies and receipt)."""
     root = Path(source['path'])
     if planned['form'] == 'provider':
         response = provider_call(manifest, source['manifest']['path'], dict(
             operation='installation', source_dir=str(root), products=products, options=options))
         return installation.prepare(response.get('installation'), source, manifest['lock'])
     copies = _copies(manifest, root, products)
-    prepared = installation.prepare(dict(actions=[dict(copy=item['copy'], to=item['to']) for item in copies]),
-                                    source, manifest['lock'])
-    receipt = dict(schema=1, id=_receipt_id(products), build_id=secrets.token_hex(8), products=products,
-                   configuration=next((product.get('configuration', '') for product in manifest['products']
-                                       if product['name'] in products), ''),
-                   built=int(time.time()), head=source['head'], branch=source['branch'], dirty=source['dirty'],
-                   copies=[dict(item, digest=installation.tree_digest(item['copy'])) for item in copies])
+    # The installation policy checks the built bundles themselves before they are kept.
+    installation.prepare(_actions(copies), source, manifest['lock'])
     folder = root / RECEIPTS
-    folder.mkdir(parents=True, exist_ok=True)
-    temporary = folder / ('.' + receipt['id'] + '.json')
-    temporary.write_text(json.dumps(receipt, indent=2) + '\n')
-    os.replace(temporary, folder / (receipt['id'] + '.json'))
+    build_id = secrets.token_hex(8)
+    try:
+        kept = _keep(copies, folder / build_id)
+        prepared = installation.prepare(_actions(kept), source, manifest['lock'])
+        receipt = dict(schema=1, id=_receipt_id(products), build_id=build_id, products=products,
+                       configuration=next((product.get('configuration', '') for product in manifest['products']
+                                           if product['name'] in products), ''),
+                       built=int(time.time()), head=source['head'], branch=source['branch'], dirty=source['dirty'],
+                       copies=kept)
+        temporary = folder / ('.' + receipt['id'] + '.json')
+        temporary.write_text(json.dumps(receipt, indent=2) + '\n')
+        os.replace(temporary, folder / (receipt['id'] + '.json'))
+    except BaseException:
+        shutil.rmtree(folder / build_id, ignore_errors=True)
+        raise
+    try:
+        _prune(folder, receipt)
+    except OSError:
+        pass  # tidying up older copies never fails a tested build
     return prepared
 
 
@@ -290,5 +361,4 @@ def ready_installation(source, manifest, build, build_id):
     receipt = _receipt(source['path'], build)
     if receipt is None or receipt['build_id'] != build_id:
         raise ProviderError('build_not_ready', 'That build is no longer ready. Refresh the list.')
-    return installation.prepare(dict(actions=[dict(copy=item['copy'], to=item['to']) for item in receipt['copies']]),
-                                source, manifest['lock'])
+    return installation.prepare(_actions(receipt['copies']), source, manifest['lock'])
