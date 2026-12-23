@@ -36,7 +36,8 @@ build, test and install steps in an `omso-build.json` ([MANIFEST](docs/MANIFEST.
 2. Open **omso Builder.app**. Click **Add…** and choose any checkout of each
    repository to register it (or use the API's `add_repository`).
 3. Pick the repository, then the branch under **Build from**, tick the products and
-   click **Build & Install**. **Preview** shows the commands without building.
+   click **Build & Install**. A group of repositories is one entry with all its
+   products in one list (see [Groups](#groups)). **Preview** shows the commands without building.
    The live log shows each step; **Stop** ends the build and its tests, keeps the
    build outputs (the next build picks up from them) and installs nothing. When
    the build and tests pass, approve the macOS dialog to install. If you cancel
@@ -44,6 +45,28 @@ build, test and install steps in an `omso-build.json` ([MANIFEST](docs/MANIFEST.
    being replaced) first. Quitting during a build offers to stop it; an
    installation always runs to the end. Closing the window keeps the build
    running; click the Dock icon to bring the window back.
+
+### Groups
+
+Repositories with one product each can share an entry in the repository menu, so
+several can be ticked and built together. Give them the same group name:
+
+```bash
+python3 scripts/build-api.py <<< '{"api_version":2,"operation":"group_repository","path":"/path/to/app","group":"Small apps"}'
+```
+
+Leave `group` out to show the repository on its own again. The group is kept in the
+builder's own repository list; nothing changes in the repositories. Each row builds
+from its own checkout, the main folder unless another one is chosen in the row's menu
+(shown when there are several).
+
+The ticked products build one after another, in the order of the repository list. A
+failed build does not stop the others; whatever passed is installed at the end with
+one approval, and each row shows how its build went. **Stop** ends the running build
+and starts none of the remaining ones; those already built wait under **Ready to
+install**.
+
+### Ready to install
 
 **Ready to install** lists finished, tested builds from every repository, including
 builds left by agents or other sessions whose installation was not completed. Each

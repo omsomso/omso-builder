@@ -7,8 +7,7 @@ app="$project_dir/build/omso Builder.app"
 cache="$project_dir/build/swift-module-cache"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$cache"
 xcrun swiftc -parse-as-library -O -target "$(uname -m)-apple-macosx13.0" -module-cache-path "$cache" \
-    "$project_dir/app/OmsoBuilder.swift" "$project_dir/app/BuildRunner.swift" \
-    "$project_dir/app/SourcePicker.swift" "$project_dir/app/ReadyBuilds.swift" -o "$app/Contents/MacOS/OmsoBuilder"
+    "$project_dir"/app/*.swift -o "$app/Contents/MacOS/OmsoBuilder"
 # The icon is drawn by app/icon/make_icon.swift; redraw it only when that file changes.
 icon_source="$project_dir/app/icon/make_icon.swift"
 icon="$project_dir/build/AppIcon.icns"

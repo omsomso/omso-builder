@@ -59,7 +59,8 @@ def _describe(checkout, tooling, fallback, fallback_problem):
 
 
 def _repository(entry, only=None):
-    result = dict(path=entry['path'], name=Path(entry['path']).name, tooling=None, problem=None, sources=[])
+    result = dict(path=entry['path'], name=Path(entry['path']).name, group=entry.get('group'),
+                  tooling=None, problem=None, sources=[])
     try:
         checkouts = gitinfo.worktrees(entry['path'])
     except GIT_ERRORS:

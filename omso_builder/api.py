@@ -19,6 +19,7 @@ OPERATIONS = {
     'repositories': (),
     'add_repository': ('path', 'tooling'),
     'remove_repository': ('path',),
+    'group_repository': ('path', 'group'),
     'sources': (),
     'plan': BUILD_FIELDS,
     'build': BUILD_FIELDS + ('dry_run', 'install_mode'),
@@ -230,6 +231,12 @@ def handle(request, log=sys.stderr, staging_root=None):
         except LookupError as error:
             raise RequestError('invalid_request', str(error))
         result = dict(status='removed')
+    elif operation == 'group_repository':
+        try:
+            entry = config.group(_absolute(request, 'path'), _string(request, 'group', required=False))
+        except (LookupError, ValueError) as error:
+            raise RequestError('invalid_request', str(error))
+        result = dict(status='grouped' if 'group' in entry else 'ungrouped', repository=entry)
     elif operation == 'sources':
         result = dict(status='listed', repositories=sources.repositories())
     elif operation == 'plan':

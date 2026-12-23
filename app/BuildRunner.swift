@@ -49,9 +49,11 @@ final class BuildRunner: ObservableObject {
     /// The runner of the latest build, for the quit dialog.
     static weak var active: BuildRunner?
     @Published var running = false { didSet { Self.isBusy = running } }
-    /// A build can be stopped while its steps run; installation cannot.
+    /// A run can be stopped while its builds run; installation cannot.
     @Published private(set) var canStop = false
     @Published private(set) var stopping = false
+    /// The builds of the latest run, in the order they run.
+    @Published private(set) var jobs: [JobProgress] = []
     private var current: Process?
     private var quitWhenStopped = false
     @Published var log = "Build progress will appear here."
@@ -59,7 +61,14 @@ final class BuildRunner: ObservableObject {
     @Published var failure = false
     @Published var canInstall = false
     @Published var logURL: URL?
-    private var pending: (Installation, BuildSource)?
+    private var pending: [PendingInstallation] = []
+    /// Runs an approved installation script as root; the self-test replaces it.
+    lazy var elevate: (String) throws -> String = { [unowned self] script in
+        var error: NSDictionary?
+        let result = self.administratorScript.executeAppleEvent(Self.runEvent(script), error: &error)
+        if let error { throw Builder.error("\(error)") }
+        return result.stringValue ?? ""
+    }
     // Reuse one unchanged script in this process. macOS controls how long its
     // authorization is cached; no password or permanent authorization is stored.
     private let administratorScript = NSAppleScript(source: """
@@ -161,10 +170,17 @@ final class BuildRunner: ObservableObject {
         if let input { try stdin.fileHandleForWriting.write(contentsOf: input) }
         try stdin.fileHandleForWriting.close()
         var pending = Data()
-        while let chunk = try logs.fileHandleForReading.read(upToCount: 8192), !chunk.isEmpty {
-            pending.append(chunk)
+        // FileHandle.read(upToCount:) waits for that many bytes, which held back short output;
+        // read what is there, a few times a second so a chatty build does not flood the window.
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let count = Darwin.read(logs.fileHandleForReading.fileDescriptor, &buffer, buffer.count)
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { break }
+            pending.append(contentsOf: buffer[..<count])
             if let text = String(data: pending, encoding: .utf8) { report(text); pending.removeAll(keepingCapacity: true) }
             else if pending.count > 65536 { report(String(decoding: pending, as: UTF8.self)); pending.removeAll() }
+            usleep(100_000)
         }
         if !pending.isEmpty { report(String(decoding: pending, as: UTF8.self)) }
         process.waitUntilExit()
@@ -181,22 +197,16 @@ final class BuildRunner: ObservableObject {
     }
 
     /// Asks the builder core to stop: it ends the running step and everything that step
-    /// started, keeps the checkout's build outputs and installs nothing.
+    /// started, keeps the checkout's build outputs and installs nothing. Builds still
+    /// waiting in the same run are not started.
     func stop(thenQuit: Bool = false) {
-        guard canStop, let current, current.isRunning else { return }
+        guard canStop else { return }
         quitWhenStopped = quitWhenStopped || thenQuit
         guard !stopping else { return }
         stopping = true
         message = "Stopping the build…"
         note("\nStop requested.\n")
-        current.terminate()
-    }
-
-    /// Clears the finished build process; returns whether a stop had been requested.
-    private func ended() -> Bool {
-        let stopped = stopping
-        current = nil; canStop = false; stopping = false
-        return stopped
+        if let current, current.isRunning { current.terminate() }
     }
 
     private func quitIfAsked() {
@@ -205,80 +215,121 @@ final class BuildRunner: ObservableObject {
         DispatchQueue.main.async { NSApp.terminate(nil) }
     }
 
-    func start(builder: Builder, source: BuildSource, selected: Set<String>, options: [String: Bool], preview: Bool) {
-        guard !running else { return }
+    /// Builds the jobs one after another. A failed one does not stop the others; whatever
+    /// passed is installed at the end with one approval.
+    func start(builder: Builder, jobs queue: [BuildJob], preview: Bool) {
+        guard !running, !queue.isEmpty else { return }
         Self.active = self
         do {
-            let input = try builder.request(source: source, selected: selected, options: options, preview: preview)
             let logURL = try newLog(builder: builder)
-            let responseURL = logURL.deletingPathExtension().appendingPathExtension("json")
-            log = ""; failure = false; running = true; canInstall = false; pending = nil
-            message = preview ? "Previewing…" : "Building and testing…"
-            let started = Date()
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let file = try FileHandle(forWritingTo: logURL)
-                    defer { try? file.close() }
-                    let code = try Self.process([Builder.python, builder.api.path], input: input, output: responseURL,
-                                                started: { process in DispatchQueue.main.async { self.current = process; self.canStop = true } }) { text in
-                        try? file.write(contentsOf: Data(text.utf8))
-                        DispatchQueue.main.async { self.append(text) }
+            log = ""; failure = false; running = true; canInstall = false; pending = []
+            jobs = queue.map { JobProgress(name: $0.name, path: $0.source.path) }
+            build(0, of: queue, builder: builder, preview: preview, logURL: logURL)
+        } catch { failure = true; message = error.localizedDescription }
+    }
+
+    private func build(_ index: Int, of queue: [BuildJob], builder: Builder, preview: Bool, logURL: URL) {
+        guard index < queue.count, !stopping else { return finishBuilds(preview: preview) }
+        let job = queue[index]
+        func finish(_ state: JobState) {
+            current = nil
+            jobs[index].state = state
+            if case .failed(let reason) = state { note(reason + "\n") }
+            build(index + 1, of: queue, builder: builder, preview: preview, logURL: logURL)
+        }
+        if queue.count > 1 { note((index == 0 ? "" : "\n") + "=== \(job.name) (\(index + 1) of \(queue.count)) ===\n") }
+        if let problem = job.problem { return finish(.failed(problem)) }
+        let input: Data
+        do {
+            input = try builder.request(source: job.source, selected: job.selected, options: job.options, preview: preview)
+        } catch { return finish(.failed(error.localizedDescription)) }
+        if let change = job.change { note(change + "\n") }
+        jobs[index].state = .building
+        message = queue.count > 1 ? "\(preview ? "Previewing" : "Building and testing") \(job.name) (\(index + 1) of \(queue.count))…"
+            : preview ? "Previewing…" : "Building and testing…"
+        let name = logURL.deletingPathExtension().lastPathComponent + (queue.count > 1 ? "-\(index + 1)" : "")
+        let responseURL = logURL.deletingLastPathComponent().appendingPathComponent(name).appendingPathExtension("json")
+        let started = Date()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { () throws -> (Int32, BuilderResponse) in
+                // Appending, because notes from the window go into the same file.
+                let descriptor = Darwin.open(logURL.path, O_WRONLY | O_APPEND)
+                guard descriptor >= 0 else { throw Builder.error("The build log is unavailable.") }
+                let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+                let code = try Self.process([Builder.python, builder.api.path], input: input, output: responseURL,
+                                            started: { process in DispatchQueue.main.async { self.launched(process) } }) { text in
+                    try? file.write(contentsOf: Data(text.utf8))
+                    DispatchQueue.main.async { self.append(text) }
+                }
+                return (code, try JSONDecoder().decode(BuilderResponse.self, from: Data(contentsOf: responseURL)))
+            }
+            DispatchQueue.main.async {
+                self.note("\nWorkflow elapsed: \(Int(Date().timeIntervalSince(started))) seconds.\n")
+                switch result {
+                case .success((_, let response)) where response.error?.code == "stopped":
+                    finish(.stopped)
+                case .success((let code, let response)):
+                    guard code == 0 && response.ok else {
+                        return finish(.failed(response.error?.message ?? "Build did not complete. See the log."))
                     }
-                    let response = try JSONDecoder().decode(BuilderResponse.self, from: Data(contentsOf: responseURL))
-                    DispatchQueue.main.async {
-                        let stopRequested = self.ended()
-                        defer { if stopRequested { self.quitIfAsked() } }
-                        self.note("\nWorkflow elapsed: \(Int(Date().timeIntervalSince(started))) seconds.\n")
-                        if response.error?.code == "stopped" {
-                            self.running = false
-                            self.message = "Build stopped. Nothing was installed."
-                            return
-                        }
-                        guard code == 0 && response.ok else {
-                            self.running = false; self.failure = true
-                            self.message = response.error?.message ?? "Build did not complete. See the log."
-                            self.note(self.message + "\n")
-                            return
-                        }
-                        if preview && response.status == "previewed" {
-                            self.running = false; self.message = "Preview complete. Nothing was built or installed."
-                        } else if response.status == "awaiting_install", let installation = response.installation {
-                            self.pending = (installation, source)
-                            self.running = false; self.canInstall = true
-                            if stopRequested {
-                                self.message = "The build finished before it could stop, so it was not installed. "
-                                    + "Install it with Retry installation or under Ready to install."
-                                self.note(self.message + "\n")
-                            } else {
-                                self.install()
-                            }
-                        } else {
-                            self.running = false; self.failure = true
-                            self.message = "Unexpected builder result; installation was not started."
-                        }
+                    if preview && response.status == "previewed" {
+                        finish(.previewed)
+                    } else if response.status == "awaiting_install", let installation = response.installation {
+                        self.pending.append(PendingInstallation(name: job.name, source: job.source, installation: installation))
+                        finish(.built)
+                    } else {
+                        finish(.failed("Unexpected builder result; installation was not started."))
                     }
-                } catch {
-                    DispatchQueue.main.async {
-                        // Stopped before the builder core could answer (it was still starting).
-                        if self.ended() {
-                            self.running = false; self.message = "Build stopped. Nothing was installed."
-                            self.note(self.message + "\n")
-                            self.quitIfAsked()
-                            return
-                        }
-                        self.running = false; self.failure = true; self.message = error.localizedDescription
-                        self.note("\n" + error.localizedDescription + "\n")
-                    }
+                case .failure(let error):
+                    // Stopped before the builder core could answer (it was still starting).
+                    finish(self.stopping ? .stopped : .failed(error.localizedDescription))
                 }
             }
-        } catch { failure = true; message = error.localizedDescription }
+        }
+    }
+
+    private func launched(_ process: Process) {
+        current = process; canStop = true
+        if stopping, process.isRunning { process.terminate() }
+    }
+
+    private func finishBuilds(preview: Bool) {
+        let stopRequested = stopping
+        canStop = false; stopping = false; running = false
+        for index in jobs.indices where jobs[index].state == .waiting { jobs[index].state = .stopped }
+        canInstall = !pending.isEmpty
+        if stopRequested {
+            if pending.isEmpty {
+                message = "Build stopped. Nothing was installed."
+            } else if jobs.count == 1 {
+                message = "The build finished before it could stop, so it was not installed. "
+                    + "Install it with Retry installation or under Ready to install."
+            } else {
+                message = "Stopped. " + JobProgress.summary(jobs)
+            }
+            note(message + "\n")
+            quitIfAsked()
+        } else if !pending.isEmpty {
+            install()
+        } else if preview, !jobs.contains(where: { $0.state != .previewed }) {
+            message = "Preview complete. Nothing was built or installed."
+        } else {
+            report(jobs.first.flatMap { if case .failed(let reason) = $0.state { return reason } else { return nil } } ?? "")
+        }
+    }
+
+    /// Ends a run: the given message for one build, or what happened to each of several.
+    private func report(_ single: String, notes: [String] = []) {
+        failure = !pending.isEmpty || jobs.contains { if case .failed = $0.state { return true } else { return false } }
+        message = jobs.count > 1 ? ([JobProgress.summary(jobs)] + notes).joined(separator: " ") : single
+        if jobs.count > 1 { note("\n" + message + "\n") }
     }
 
     /// Installs a build that already passed its tests, without rebuilding it.
     func installReady(builder: Builder, build: ReadyBuild) {
         guard !running else { return }
         do { _ = try newLog(builder: builder) } catch { failure = true; message = error.localizedDescription; return }
-        log = ""; failure = false; running = true; canInstall = false; pending = nil
+        log = ""; failure = false; running = true; canInstall = false; pending = []; jobs = []
         message = "Checking the finished build…"
         note("Installing ready build: \(build.repository.name) · \(build.name) · \(build.configuration) · "
              + build.products.joined(separator: ", ") + "\nBuild \(build.build_id)\nFolder: \(build.source.path)\n")
@@ -296,7 +347,8 @@ final class BuildRunner: ObservableObject {
                         self.note(self.message + "\n")
                         return
                     }
-                    self.pending = (installation, build.source); self.canInstall = true
+                    self.pending = [PendingInstallation(name: build.repository.name, source: build.source, installation: installation)]
+                    self.canInstall = true
                     self.install()
                 case .failure(let error):
                     self.failure = true; self.message = error.localizedDescription
@@ -306,52 +358,95 @@ final class BuildRunner: ObservableObject {
         }
     }
 
+    /// Takes the checkout's lock and checks the tested files. The caller releases the lock.
+    private static func locked(_ item: PendingInstallation) throws -> Int32 {
+        let descriptor = Darwin.open(item.installation.lock_path, O_RDWR | O_CREAT, 0o600)
+        guard descriptor >= 0 else { throw Builder.error("Could not lock this build.") }
+        do {
+            guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                throw Builder.error("Another build is running. Retry installation when it finishes.")
+            }
+            try item.installation.validate(source: item.source)
+            return descriptor
+        } catch {
+            release([descriptor])
+            throw error
+        }
+    }
+
+    private static func release(_ locks: [Int32]) {
+        for descriptor in locks { flock(descriptor, LOCK_UN); Darwin.close(descriptor) }
+    }
+
+    /// Installs everything pending with one approval. A build that changed since its tests, or
+    /// whose checkout is busy, is left out and stays pending.
     func install() {
-        guard !running, let (installation, source) = pending else { return }
+        guard !running, !pending.isEmpty else { return }
+        let items = pending
         running = true; failure = false; message = "Checking built files before installation…"
         DispatchQueue.global(qos: .userInitiated).async {
-            let descriptor = Darwin.open(installation.lock_path, O_RDWR | O_CREAT, 0o600)
-            guard descriptor >= 0 else {
-                DispatchQueue.main.async { self.running = false; self.failure = true; self.message = "Could not lock this build." }
-                return
+            var locks: [Int32] = [], checked: [PendingInstallation] = [], problems: [String: String] = [:]
+            for item in items {
+                do { locks.append(try Self.locked(item)); checked.append(item) }
+                catch { problems[item.source.path] = error.localizedDescription }
             }
-            do {
-                guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw Builder.error("Another build is running. Retry installation when it finishes.") }
-                try installation.validate(source: source)
-                DispatchQueue.main.async {
-                    self.message = "Installing… Approve the macOS dialog if shown."
-                    self.note("\nInstalling:\n" + installation.summary.map { "  " + $0 }.joined(separator: "\n") + "\n")
-                    var error: NSDictionary?
-                    let result = self.administratorScript.executeAppleEvent(Self.runEvent(installation.script), error: &error)
-                    if let error {
-                        flock(descriptor, LOCK_UN); Darwin.close(descriptor)
-                        self.running = false; self.failure = true
-                        self.message = "Installation was not completed. You can retry without rebuilding."
-                        self.note("\nInstallation: \(error)\n")
-                        return
+            DispatchQueue.main.async {
+                guard !checked.isEmpty else { return self.finishInstall(done: [], problems: problems) }
+                self.message = "Installing… Approve the macOS dialog if shown."
+                self.note("\nInstalling:\n" + checked.flatMap(\.installation.summary).map { "  " + $0 }.joined(separator: "\n") + "\n")
+                let token = "omso-builder-" + UUID().uuidString
+                let installed: [PendingInstallation]
+                do {
+                    let output = try self.elevate(InstallScript.combined(checked.map(\.installation.script), token: token))
+                    let outcome = InstallScript.outcome(output, count: checked.count, token: token)
+                    self.note(outcome.log + "\n")
+                    installed = checked.enumerated().filter { outcome.installed.contains($0.offset) }.map(\.element)
+                    for (index, item) in checked.enumerated() where !outcome.installed.contains(index) {
+                        problems[item.source.path] = "The installation failed. See the log and retry."
                     }
-                    self.note((result.stringValue ?? "") + "\n")
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        defer { flock(descriptor, LOCK_UN); Darwin.close(descriptor) }
+                } catch {
+                    Self.release(locks)
+                    self.note("\nInstallation: \(error.localizedDescription)\n")
+                    return self.finishInstall(done: [], problems: problems)
+                }
+                let failed = problems
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var done: [PendingInstallation] = [], problems = failed
+                    for item in installed {
                         do {
-                            for command in installation.post_install {
+                            for command in item.installation.post_install {
                                 let code = try Self.process(command) { text in DispatchQueue.main.async { self.note(text) } }
                                 guard code == 0 else { throw Builder.error("Files installed, but a follow-up step failed. See the log and retry.") }
                             }
-                            DispatchQueue.main.async {
-                                self.running = false; self.failure = false; self.canInstall = false; self.pending = nil
-                                self.message = (["Installed."] + installation.notes).joined(separator: " ")
-                                self.note((["Installation completed."] + installation.notes).joined(separator: "\n") + "\n")
-                            }
+                            done.append(item)
                         } catch {
-                            DispatchQueue.main.async { self.running = false; self.failure = true; self.message = error.localizedDescription }
+                            problems[item.source.path] = error.localizedDescription
                         }
                     }
+                    Self.release(locks)
+                    DispatchQueue.main.async { self.finishInstall(done: done, problems: problems) }
                 }
-            } catch {
-                flock(descriptor, LOCK_UN); Darwin.close(descriptor)
-                DispatchQueue.main.async { self.running = false; self.failure = true; self.message = error.localizedDescription }
             }
         }
+    }
+
+    /// Problems are by checkout. A build that is neither done nor a problem was not approved.
+    private func finishInstall(done: [PendingInstallation], problems: [String: String]) {
+        for item in pending {
+            if let problem = problems[item.source.path] { note("\n\(item.name): \(problem)\n") }
+        }
+        let paths = Set(done.map(\.source.path))
+        let single = pending.first.flatMap { problems[$0.source.path] }
+            ?? "Installation was not completed. You can retry without rebuilding."
+        pending.removeAll { paths.contains($0.source.path) }
+        for index in jobs.indices {
+            if paths.contains(jobs[index].path) { jobs[index].state = .installed }
+            else if let problem = problems[jobs[index].path] { jobs[index].state = .failed(problem) }
+        }
+        running = false; canInstall = !pending.isEmpty
+        var notes: [String] = []
+        for note in done.flatMap(\.installation.notes) where !notes.contains(note) { notes.append(note) }
+        if !done.isEmpty { note((["Installation completed."] + notes).joined(separator: "\n") + "\n") }
+        report(pending.isEmpty ? (["Installed."] + notes).joined(separator: " ") : single, notes: notes)
     }
 }

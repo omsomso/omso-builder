@@ -355,6 +355,26 @@ class StepsFormTests(BuilderTestCase):
         self.assertEqual(response['status'], 'completed', response['_log'])
         self.assertEqual((self.staging / 'Applications/omso/Demo.app/Contents/MacOS/Demo').read_text(), 'feature edit')
 
+    def test_repositories_are_grouped_and_ungrouped(self):
+        def groups():
+            return [item['group'] for item in self.api(dict(operation='sources'))['repositories']]
+        self.assertEqual(groups(), [None])
+        response = self.api(dict(operation='group_repository', path=str(self.root), group='Small apps'))
+        self.assertEqual((response['status'], response['repository']),
+                         ('grouped', dict(path=str(self.root), group='Small apps')))
+        self.add(self.root)  # Registering it again keeps its group.
+        self.assertEqual(groups(), ['Small apps'])
+        # Grouping only changes how it is shown: it builds as before.
+        response = self.api(dict(operation='build', source_dir=str(self.root), products=['Demo'], dry_run=True))
+        self.assertEqual(response['status'], 'previewed')
+        for request in (dict(path=str(self.root), group=' padded '), dict(path=str(self.root), group=''),
+                        dict(path=str(self.root), group=3), dict(path=str(self.base), group='Small apps')):
+            response = self.api(dict(operation='group_repository', **request), expect=2)
+            self.assertEqual(response['error']['code'], 'invalid_request')
+        self.assertEqual(groups(), ['Small apps'])
+        self.assertEqual(self.api(dict(operation='group_repository', path=str(self.root)))['status'], 'ungrouped')
+        self.assertEqual(groups(), [None])
+
     def test_unregistered_and_relative_sources_are_rejected(self):
         other = self.repository('other', {'omso-build.json': STEPS_MANIFEST})
         response = self.api(dict(operation='plan', source_dir=str(other), products=['Demo']), expect=1)

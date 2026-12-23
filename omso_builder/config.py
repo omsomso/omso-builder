@@ -1,10 +1,12 @@
 """Registered repositories, kept in the user's Application Support folder.
 
-{"schema": 1, "repositories": [{"path": "/abs/primary/checkout", "tooling": "/abs/checkout"}]}
+{"schema": 1, "repositories": [{"path": "/abs/primary/checkout", "tooling": "/abs/checkout",
+                                "group": "Small apps"}]}
 
 `tooling` is optional. It names the checkout whose omso-build.json builds the
 repository's checkouts that have none; by default the checkout of `main`, else
-the primary checkout. OMSO_BUILDER_CONFIG overrides the file (tests).
+the primary checkout. `group` is optional too: the app shows repositories with the
+same group name as one entry. OMSO_BUILDER_CONFIG overrides the file (tests).
 """
 import json
 import os
@@ -20,6 +22,10 @@ def path():
     return Path(os.environ.get('OMSO_BUILDER_CONFIG') or DEFAULT_PATH)
 
 
+def _valid_group(value):
+    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+
+
 def load():
     file = path()
     try:
@@ -30,9 +36,10 @@ def load():
     if not isinstance(entries, list):
         raise ValueError(f'{file} is not an omso Builder repository list (schema 1).')
     for entry in entries:
-        if (not isinstance(entry, dict) or set(entry) - {'path', 'tooling'} or
+        if (not isinstance(entry, dict) or set(entry) - {'path', 'tooling', 'group'} or
                 not isinstance(entry.get('path'), str) or not os.path.isabs(entry['path']) or
-                not isinstance(entry.get('tooling', '/'), str) or not os.path.isabs(entry.get('tooling', '/'))):
+                not isinstance(entry.get('tooling', '/'), str) or not os.path.isabs(entry.get('tooling', '/')) or
+                not _valid_group(entry.get('group', '-'))):
             raise ValueError(f'{file} has an invalid repository entry.')
     return [dict(entry) for entry in entries]
 
@@ -48,7 +55,7 @@ def save(repositories):
 
 
 def add(folder, tooling=None):
-    """Register the repository containing folder (any of its checkouts)."""
+    """Register the repository containing folder (any of its checkouts). Its group is kept."""
     entry = dict(path=str(gitinfo.primary_checkout(folder)))
     if tooling:
         entry['tooling'] = str(Path(tooling).resolve())
@@ -57,7 +64,25 @@ def add(folder, tooling=None):
     if index is None:
         repositories.append(entry)
     else:
+        if 'group' in repositories[index]:
+            entry['group'] = repositories[index]['group']
         repositories[index] = entry
+    save(repositories)
+    return entry
+
+
+def group(folder, name=None):
+    """Show a registered repository under a group name, or on its own when name is None."""
+    if name is not None and not _valid_group(name):
+        raise ValueError('group must be a nonempty name without surrounding spaces.')
+    root = str(Path(folder).resolve())
+    repositories = load()
+    entry = next((item for item in repositories if item['path'] == root), None)
+    if entry is None:
+        raise LookupError('That repository is not registered.')
+    entry.pop('group', None)
+    if name is not None:
+        entry['group'] = name
     save(repositories)
     return entry
 

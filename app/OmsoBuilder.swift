@@ -57,6 +57,7 @@ struct BuildSource: Decodable, Identifiable, Equatable {
 struct Repository: Decodable, Identifiable, Equatable {
     let path: String
     let name: String
+    let group: String?
     let problem: String?
     let sources: [BuildSource]
     var id: String { path }
@@ -85,6 +86,9 @@ struct Builder {
             throw Self.error("The omso-builder folder has moved. Rebuild the app from its new location.")
         }
     }
+
+    /// A builder core in another folder (self-test).
+    init(root: URL) { self.root = root }
 
     static func error(_ message: String) -> NSError {
         NSError(domain: "OmsoBuilder", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -159,10 +163,10 @@ struct Builder {
 struct BuilderView: View {
     let builder: Builder
     @State private var repositories: [Repository]
-    @State private var repositoryPath: String
-    @State private var sourcePath: String
-    @State private var selected: Set<String>
-    @State private var options: [String: Bool]
+    @State private var entryID: String
+    /// By repository path. Read from the saved ones once, so a checkout that disappears while the
+    /// window is open is shown as unavailable instead of another one taking its place.
+    @State private var choices: [String: BuildChoice]
     @StateObject private var runner = BuildRunner()
     @StateObject private var pulls = PullRequestStore()
     @StateObject private var ready = ReadyBuildStore()
@@ -170,37 +174,48 @@ struct BuilderView: View {
     @State private var loadGeneration = 0
     @Environment(\.openWindow) private var openWindow
 
-    private var repository: Repository? { repositories.first { $0.path == repositoryPath } }
-    private var sources: [BuildSource] { repository?.sources ?? [] }
-    private var source: BuildSource? { sources.first { $0.path == sourcePath } }
+    private var entries: [BuildEntry] { BuildEntry.entries(repositories) }
+    private var entry: BuildEntry? { BuildEntry.find(entryID, in: entries) }
+    /// The repository shown on its own; nil while a group is shown.
+    private var repository: Repository? { entry.flatMap { $0.isGroup ? nil : $0.members.first } }
+    private var source: BuildSource? { repository.flatMap { choice($0).source(in: $0) } }
     private var products: [String] { source?.products ?? [] }
-    private var buildable: Bool { source != nil && source?.problem == nil && !selected.isEmpty && !runner.running && !checking }
+    private var members: [Repository] { entry?.members ?? [] }
+    private var selectedCount: Int { members.reduce(0) { $0 + choice($1).selected(in: $1).count } }
+    private var productCount: Int { members.reduce(0) { $0 + (choice($1).source(in: $1)?.products.count ?? 0) } }
+    private var buildable: Bool {
+        !runner.running && !checking && members.contains { repository in
+            let choice = choice(repository)
+            return choice.source(in: repository)?.problem == nil && !choice.selected(in: repository).isEmpty
+        }
+    }
 
     init(builder: Builder, repositories: [Repository]) {
         self.builder = builder
-        let defaults = UserDefaults.standard
-        let repository = repositories.first { $0.path == defaults.string(forKey: "selectedRepository") } ?? repositories.first
+        let entries = BuildEntry.entries(repositories)
         _repositories = State(initialValue: repositories)
-        _repositoryPath = State(initialValue: repository?.path ?? "")
-        let source = repository.flatMap { Self.initialSource($0) }
-        _sourcePath = State(initialValue: source?.path ?? "")
-        _selected = State(initialValue: Self.initialSelection(repository: repository, source: source))
-        _options = State(initialValue: repository.map { Self.savedOptions($0.path) } ?? [:])
+        _choices = State(initialValue: BuildChoice.adding(repositories, to: [:]))
+        let saved = BuildEntry.find(UserDefaults.standard.string(forKey: "selectedRepository"), in: entries)
+        _entryID = State(initialValue: (saved ?? entries.first)?.id ?? "")
     }
 
-    private static func initialSource(_ repository: Repository) -> BuildSource? {
-        let saved = UserDefaults.standard.string(forKey: "selectedSource." + repository.path)
-        return repository.sources.first { $0.path == saved } ?? repository.sources.first { $0.primary } ?? repository.sources.first
+    private func choice(_ repository: Repository) -> BuildChoice { choices[repository.path] ?? BuildChoice(saved: repository) }
+
+    private func binding(_ repository: Repository) -> Binding<BuildChoice> {
+        Binding(get: { choice(repository) }, set: { new in
+            if new.options != choice(repository).options {
+                UserDefaults.standard.set(new.options, forKey: "options." + repository.path)
+            }
+            choices[repository.path] = new
+        })
     }
 
-    private static func initialSelection(repository: Repository?, source: BuildSource?) -> Set<String> {
-        guard let repository, let source else { return [] }
-        let saved = UserDefaults.standard.stringArray(forKey: "selectedProducts." + repository.path)
-        return Set(saved ?? source.products).intersection(source.products)
-    }
-
-    private static func savedOptions(_ repository: String) -> [String: Bool] {
-        (UserDefaults.standard.dictionary(forKey: "options." + repository) as? [String: Bool]) ?? [:]
+    private func tickAll(_ on: Bool) {
+        for repository in members {
+            var new = choice(repository)
+            new.ticked = on ? Set(new.source(in: repository)?.products ?? []) : []
+            choices[repository.path] = new
+        }
     }
 
     var body: some View {
@@ -220,8 +235,8 @@ struct BuilderView: View {
                     } else {
                         // A menu scales to any number of registered repositories; a segmented control does not.
                         Text("Repository")
-                        Picker("Repository", selection: $repositoryPath) {
-                            ForEach(repositories) { Text($0.name).tag($0.path) }
+                        Picker("Repository", selection: $entryID) {
+                            ForEach(entries) { Text($0.name).tag($0.id) }
                         }.pickerStyle(.menu).labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Button("Add…") { addRepository() }.disabled(runner.running || checking)
@@ -230,8 +245,17 @@ struct BuilderView: View {
                 if let problem = repository?.problem {
                     Text(problem).font(.caption).foregroundStyle(.red)
                 }
-                sourceSection
-                productSection
+                if let repository {
+                    sourceSection(repository)
+                    selectionHeader
+                    productSection(repository)
+                } else if let entry {
+                    selectionHeader
+                    GroupView(members: entry.members, choice: binding, jobs: runner.jobs, busy: runner.running || checking)
+                    Text("Builds and tests the ticked products one after another, then installs those that passed "
+                         + "with one macOS approval dialog.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 Divider()
                 HStack {
                     Button("Open /Applications/omso") { NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/omso")) }
@@ -239,7 +263,7 @@ struct BuilderView: View {
                     Spacer()
                     if runner.canStop {
                         Button("Stop") { runner.stop() }.disabled(runner.stopping)
-                            .help("Stop the build and its tests. Nothing is installed; the checkout's build outputs are kept.")
+                            .help("Stop the build, its tests and any builds still waiting. Nothing is installed; build outputs are kept.")
                     }
                     Button("Preview") { start(preview: true) }.disabled(!buildable)
                     Button("Build & Install") { start(preview: false) }.buttonStyle(.borderedProminent).disabled(!buildable)
@@ -274,11 +298,13 @@ struct BuilderView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }.frame(minWidth: 380)
         }.padding(24).frame(minWidth: 980, idealWidth: 1060, minHeight: 820)
-            .onChange(of: repositoryPath) { path in switchRepository(path) }
-            .onChange(of: sourcePath) { _ in selected.formIntersection(Set(products)) }
+            .onChange(of: entryID) { id in
+                UserDefaults.standard.set(id, forKey: "selectedRepository")
+                refreshPulls()
+            }
             .onAppear {
                 BuilderAppDelegate.showWindow = { openWindow(id: "builder") }
-                if let repository { pulls.refresh(root: repository.root) }; ready.refresh(builder: builder)
+                refreshPulls(); ready.refresh(builder: builder)
             }
             .onChange(of: runner.running) { running in if !running { ready.refresh(builder: builder) } }
             // Commits, merges and branch switches happen while the app stays open; keep the display current.
@@ -289,10 +315,20 @@ struct BuilderView: View {
             }
     }
 
-    @ViewBuilder private var sourceSection: some View {
+    private var selectionHeader: some View {
+        HStack {
+            Text("\(selectedCount) of \(productCount) selected").font(.subheadline)
+            Spacer()
+            Button("All") { tickAll(true) }
+            Button("None") { tickAll(false) }
+            if entry?.isGroup == true { Button("Refresh") { refresh() }.disabled(runner.running || checking) }
+        }
+    }
+
+    @ViewBuilder private func sourceSection(_ repository: Repository) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                SourcePicker(sources: sources, selection: $sourcePath, pulls: pulls)
+                SourcePicker(sources: repository.sources, selection: binding(repository).sourcePath, pulls: pulls)
                 Button("Refresh") { refresh() }.disabled(runner.running || checking)
             }
             if let source {
@@ -317,29 +353,24 @@ struct BuilderView: View {
         }
     }
 
-    @ViewBuilder private var productSection: some View {
-        HStack {
-            Text("\(selected.count) of \(products.count) selected").font(.subheadline)
-            Spacer()
-            Button("All") { selected = Set(products) }
-            Button("None") { selected = [] }
-        }
+    @ViewBuilder private func productSection(_ repository: Repository) -> some View {
+        let choice = binding(repository)
         ScrollView {
             LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
                       alignment: .leading, spacing: 14) {
                 ForEach(products, id: \.self) { product in
-                    Toggle(product, isOn: Binding(get: { selected.contains(product) }, set: { on in
-                        if on { selected.insert(product) } else { selected.remove(product) }
+                    Toggle(product, isOn: Binding(get: { choice.wrappedValue.ticked.contains(product) }, set: { on in
+                        if on { choice.wrappedValue.ticked.insert(product) } else { choice.wrappedValue.ticked.remove(product) }
                     })).toggleStyle(.checkbox)
                 }
             }.padding(14)
         }.frame(minHeight: 200).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
         ForEach(source?.options ?? []) { option in
             VStack(alignment: .leading, spacing: 5) {
-                Toggle(option.label, isOn: Binding(get: { options[option.id] ?? option.default }, set: { value in
-                    options[option.id] = value
-                    UserDefaults.standard.set(options, forKey: "options." + repositoryPath)
-                })).toggleStyle(.checkbox).disabled(!Builder.applicable(option, selected: selected))
+                Toggle(option.label, isOn: Binding(get: { choice.wrappedValue.options[option.id] ?? option.default },
+                                                   set: { choice.wrappedValue.options[option.id] = $0 }))
+                    .toggleStyle(.checkbox)
+                    .disabled(!Builder.applicable(option, selected: choice.wrappedValue.selected(in: repository)))
                 if !option.help.isEmpty {
                     Text(option.help).font(.caption).foregroundStyle(.secondary)
                 }
@@ -352,15 +383,7 @@ struct BuilderView: View {
         }
     }
 
-    private func switchRepository(_ path: String) {
-        guard let repository else { return }
-        UserDefaults.standard.set(path, forKey: "selectedRepository")
-        let source = Self.initialSource(repository)
-        sourcePath = source?.path ?? ""
-        selected = Self.initialSelection(repository: repository, source: source)
-        options = Self.savedOptions(path)
-        pulls.refresh(root: repository.root)
-    }
+    private func refreshPulls() { if let repository { pulls.refresh(root: repository.root) } }
 
     /// Lists sources off the main thread; only the newest request updates the window.
     private func loadSources(_ done: @escaping (Result<Void, Error>) -> Void) {
@@ -372,13 +395,11 @@ struct BuilderView: View {
                 guard generation == loadGeneration else { return }
                 switch result {
                 case .success(let fresh):
-                    let hadRepository = repository != nil
                     repositories = fresh
-                    if !hadRepository || repository == nil, let first = fresh.first {
-                        repositoryPath = first.path
-                        switchRepository(first.path)
-                    }
-                    selected.formIntersection(Set(products))
+                    choices = BuildChoice.adding(fresh, to: choices)
+                    // A repository may have joined or left a group, or gone from the list.
+                    let entries = BuildEntry.entries(fresh)
+                    if let shown = BuildEntry.find(entryID, in: entries) ?? entries.first, shown.id != entryID { entryID = shown.id }
                     done(.success(()))
                 case .failure(let error): done(.failure(error))
                 }
@@ -387,13 +408,14 @@ struct BuilderView: View {
     }
 
     private func refresh() {
-        if let repository { pulls.refresh(root: repository.root) }
+        refreshPulls()
         ready.refresh(builder: builder)
         loadSources { result in
             switch result {
             case .success:
-                runner.failure = source == nil
-                runner.message = source == nil ? "That source folder is no longer available. Choose another version."
+                let missing = members.contains { choice($0).source(in: $0) == nil }
+                runner.failure = missing
+                runner.message = missing ? "That source folder is no longer available. Choose another version."
                     : "Source versions refreshed. Local edits are included when you build."
             case .failure(let error):
                 runner.failure = true
@@ -410,7 +432,8 @@ struct BuilderView: View {
         do {
             try builder.add(repository: url)
             loadSources { _ in
-                if let added = repositories.first(where: { url.path.hasPrefix($0.path) }) { repositoryPath = added.path }
+                if let added = repositories.first(where: { url.path.hasPrefix($0.path) }),
+                   let entry = BuildEntry.find(added.path, in: entries) { entryID = entry.id }
             }
         } catch {
             runner.failure = true; runner.message = error.localizedDescription
@@ -421,31 +444,20 @@ struct BuilderView: View {
     /// so new commits or a branch switch since the last refresh never block a build.
     private func start(preview: Bool) {
         guard !checking, !runner.running else { return }
-        let before = source
+        let before = members.map { (repository: $0, choice: choice($0)) }
         checking = true
         runner.failure = false
-        runner.message = "Checking the selected source…"
+        runner.message = before.count > 1 ? "Checking the selected sources…" : "Checking the selected source…"
         loadSources { result in
             checking = false
             if case .failure(let error) = result {
                 runner.failure = true; runner.message = error.localizedDescription; return
             }
-            guard let source, source.problem == nil else {
-                runner.failure = true
-                runner.message = source?.problem ?? "That source folder is no longer available. Choose another version."
-                return
+            let jobs = before.compactMap { item in
+                BuildChoice.job(before: item, now: repositories.first { $0.path == item.repository.path })
             }
-            guard !selected.isEmpty else {
-                runner.failure = true
-                runner.message = "The selected products are not in this source version. Choose products and build again."
-                return
-            }
-            runner.start(builder: builder, source: source, selected: selected, options: options, preview: preview)
-            if runner.running, let change = Builder.sourceChange(from: before, to: source) {
-                runner.note(change + "\n")
-            }
-            UserDefaults.standard.set(products.filter(selected.contains), forKey: "selectedProducts." + repositoryPath)
-            UserDefaults.standard.set(source.path, forKey: "selectedSource." + repositoryPath)
+            runner.start(builder: builder, jobs: jobs, preview: preview)
+            for item in before { item.choice.save(item.repository) }
         }
     }
 }
@@ -490,6 +502,8 @@ final class BuilderAppDelegate: NSObject, NSApplicationDelegate {
 enum SelfTest {
     static func run(builder: Builder) throws {
         try BuildRunner.selfTest()
+        try BuildRunner.queueSelfTest()
+        BuildChoice.selfTest()
         precondition(!BuilderAppDelegate.quitsAfterLastWindow(busy: true), "Closing the window must not quit a running build")
         precondition(BuilderAppDelegate.quitsAfterLastWindow(busy: false))
         struct Listed: Decodable { let ok: Bool; let repositories: [[String: String]]? }
