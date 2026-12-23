@@ -5,7 +5,8 @@
 
 `tooling` is optional. It names the checkout whose omso-build.json builds the
 repository's checkouts that have none; by default the checkout of `main`, else
-the primary checkout. `group` is optional too: the app shows repositories with the
+the primary checkout. `group` is optional too: it replaces the group named in the
+repository's omso-build.json on this machine. The app shows repositories with the
 same group name as one entry. OMSO_BUILDER_CONFIG overrides the file (tests).
 """
 import json
@@ -14,16 +15,13 @@ from pathlib import Path
 import tempfile
 
 from . import gitinfo
+from .manifest import valid_group
 
 DEFAULT_PATH = Path.home() / 'Library/Application Support/omso Builder/repositories.json'
 
 
 def path():
     return Path(os.environ.get('OMSO_BUILDER_CONFIG') or DEFAULT_PATH)
-
-
-def _valid_group(value):
-    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
 
 
 def load():
@@ -39,7 +37,7 @@ def load():
         if (not isinstance(entry, dict) or set(entry) - {'path', 'tooling', 'group'} or
                 not isinstance(entry.get('path'), str) or not os.path.isabs(entry['path']) or
                 not isinstance(entry.get('tooling', '/'), str) or not os.path.isabs(entry.get('tooling', '/')) or
-                not _valid_group(entry.get('group', '-'))):
+                not valid_group(entry.get('group', '-'))):
             raise ValueError(f'{file} has an invalid repository entry.')
     return [dict(entry) for entry in entries]
 
@@ -72,8 +70,8 @@ def add(folder, tooling=None):
 
 
 def group(folder, name=None):
-    """Show a registered repository under a group name, or on its own when name is None."""
-    if name is not None and not _valid_group(name):
+    """Show a registered repository under a group name on this machine, or under its manifest's when name is None."""
+    if name is not None and not valid_group(name):
         raise ValueError('group must be a nonempty name without surrounding spaces.')
     root = str(Path(folder).resolve())
     repositories = load()

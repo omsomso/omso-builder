@@ -23,6 +23,10 @@ class ManifestError(ValueError):
     pass
 
 
+def valid_group(value):
+    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+
+
 def load(checkout):
     """The checkout's validated manifest, or None when it has none."""
     file = Path(checkout) / FILENAME
@@ -154,10 +158,12 @@ def _product(data, index):
 def validate(data):
     if isinstance(data, dict) and type(data.get('schema')) is int and data['schema'] > SCHEMA:
         raise ManifestError(f'{FILENAME} schema {data["schema"]} needs a newer omso Builder.')
-    _fields(data, ('schema', 'name', 'products'), ('lock', 'notes', 'options', 'provider'), FILENAME)
+    _fields(data, ('schema', 'name', 'products'), ('group', 'lock', 'notes', 'options', 'provider'), FILENAME)
     if type(data['schema']) is not int or data['schema'] != SCHEMA:
         raise ManifestError(f'{FILENAME} schema must be {SCHEMA}.')
-    result = dict(schema=SCHEMA, name=_text(data['name'], 'name'),
+    if 'group' in data and not valid_group(data['group']):
+        raise ManifestError('group must be a nonempty name without surrounding spaces.')
+    result = dict(schema=SCHEMA, name=_text(data['name'], 'name'), group=data.get('group'),
                   lock=_relative(data.get('lock', DEFAULT_LOCK), 'lock'),
                   notes=_strings(data.get('notes', []), 'notes', nonempty=False))
     products = data['products']

@@ -17,13 +17,15 @@ types are rejected. Responses have `ok`, `operation` and `status`, or
 | `repositories` | none | `repositories` (the registered list) and `config` (its file) |
 | `add_repository` | `path` (any checkout), optional `tooling` | `status: "added"`; registers the repository's primary checkout |
 | `remove_repository` | `path` (the registered path) | `status: "removed"` |
-| `group_repository` | `path` (the registered path), optional `group` | `status: "grouped"`, or `"ungrouped"` without `group`; `repository` is its entry |
+| `group_repository` | `path` (the registered path), optional `group` | Sets this machine's group name: `status: "grouped"`. Without `group`, removes it: `"ungrouped"`. `repository` is its entry in the list |
 
 The list lives in `~/Library/Application Support/omso Builder/repositories.json`
 (`OMSO_BUILDER_CONFIG` overrides it). `tooling` names the checkout whose
 `omso-build.json` builds checkouts that have none (see [MANIFEST](MANIFEST.md)).
 Repositories with the same `group` name are one entry in the app; the API builds each
-checkout on its own either way. Registering a repository again keeps its group.
+checkout on its own either way. A repository names its group in its `omso-build.json`;
+a group in this list replaces that name on this machine. Registering a repository again
+keeps its group in the list.
 
 ## Sources
 
@@ -34,7 +36,7 @@ JSON
 ```
 
 `repositories` is an array of `{path, name, group, tooling, problem, sources}`;
-`group` is `null` for a repository shown on its own. Each source:
+`group` is the name in effect, or `null` for a repository shown on its own. Each source:
 
 | Field | Meaning |
 | --- | --- |

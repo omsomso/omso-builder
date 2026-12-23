@@ -21,6 +21,7 @@ built.
 | `schema` | yes | `1`. A higher number asks for a newer omso Builder. |
 | `name` | yes | Repository name shown in the app, e.g. `"omso DAW"`. |
 | `products` | yes | The products (form-specific, below). |
+| `group` | no | Group name. The app shows repositories with the same group name as one entry, on every machine that lists them. The main (tooling) checkout's manifest decides it. Builders older than December 2026 reject this field, so update omso Builder first. |
 | `lock` | no | Lock file, relative to the checkout (default `build/.omso-builder.lock`). Builds and installations of one checkout hold it; share it with the repository's own tools to exclude them. |
 | `notes` | no | Short lines shown under the product list. |
 

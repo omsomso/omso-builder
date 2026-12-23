@@ -375,6 +375,27 @@ class StepsFormTests(BuilderTestCase):
         self.assertEqual(self.api(dict(operation='group_repository', path=str(self.root)))['status'], 'ungrouped')
         self.assertEqual(groups(), [None])
 
+    def test_a_repository_names_its_own_group(self):
+        def groups():
+            return [item['group'] for item in self.api(dict(operation='sources'))['repositories']]
+        manifest = self.root / 'omso-build.json'
+        manifest.write_text(json.dumps(dict(STEPS_MANIFEST, group='Small apps')))
+        self.assertEqual(groups(), ['Small apps'])
+        self.assertNotIn('group', json.loads(self.config.read_text())['repositories'][0])
+        # A name set on this machine replaces it; removing that name brings it back.
+        self.api(dict(operation='group_repository', path=str(self.root), group='Mine'))
+        self.assertEqual(groups(), ['Mine'])
+        self.api(dict(operation='group_repository', path=str(self.root)))
+        self.assertEqual(groups(), ['Small apps'])
+        # The main checkout names it, so a branch without the line does not take it out of its group.
+        worktree = self.base / 'demo-older'
+        git(self.root, 'worktree', 'add', '-q', '-b', 'older', str(worktree))
+        self.assertEqual(groups(), ['Small apps'])
+        # Without a manifest in the main checkout, the branch that has one names it.
+        (worktree / 'omso-build.json').write_text(json.dumps(dict(STEPS_MANIFEST, group='Branch group')))
+        manifest.unlink()
+        self.assertEqual(groups(), ['Branch group'])
+
     def test_unregistered_and_relative_sources_are_rejected(self):
         other = self.repository('other', {'omso-build.json': STEPS_MANIFEST})
         response = self.api(dict(operation='plan', source_dir=str(other), products=['Demo']), expect=1)
@@ -564,6 +585,8 @@ class ManifestTests(unittest.TestCase):
         self.rejects(dict(STEPS_MANIFEST, schema=2), 'newer omso Builder')
         self.rejects(dict(STEPS_MANIFEST, schema='1'), 'schema must be 1')
         self.rejects(dict(STEPS_MANIFEST, extra=1), 'unknown fields')
+        self.rejects(dict(STEPS_MANIFEST, group=''), 'group must be')
+        self.rejects(dict(STEPS_MANIFEST, group=['Small apps']), 'group must be')
         self.rejects(dict(STEPS_MANIFEST, lock='/tmp/lock'), 'relative path')
         self.rejects(dict(STEPS_MANIFEST, options=[]), 'need a provider')
         self.rejects(dict(STEPS_MANIFEST, products=[]), 'nonempty')

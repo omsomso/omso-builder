@@ -49,16 +49,22 @@ build, test and install steps in an `omso-build.json` ([MANIFEST](docs/MANIFEST.
 ### Groups
 
 Repositories with one product each can share an entry in the repository menu, so
-several can be ticked and built together. Give them the same group name:
+several can be ticked and built together. Give them the same group name in their
+`omso-build.json`, and they are grouped on every machine that lists them:
 
-```bash
-python3 scripts/build-api.py <<< '{"api_version":2,"operation":"group_repository","path":"/path/to/app","group":"Small apps"}'
+```json
+"group": "Small apps"
 ```
 
-Leave `group` out to show the repository on its own again. The group is kept in the
-builder's own repository list; nothing changes in the repositories. Each row builds
-from its own checkout, the main folder unless another one is chosen in the row's menu
-(shown when there are several).
+To use another group name on one machine only, set it in that builder's own repository
+list. Leave `group` out of the request to go back to the repository's own:
+
+```bash
+python3 scripts/build-api.py <<< '{"api_version":2,"operation":"group_repository","path":"/path/to/app","group":"My apps"}'
+```
+
+Each row builds from its own checkout, the main folder unless another one is chosen in
+the row's menu (shown when there are several).
 
 The ticked products build one after another, in the order of the repository list. A
 failed build does not stop the others; whatever passed is installed at the end with

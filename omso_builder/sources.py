@@ -76,15 +76,17 @@ def _repository(entry, only=None):
     result['tooling'] = tooling
     if fallback:
         result['name'] = fallback['name']
+        result['group'] = result['group'] or fallback['group']
     if only is not None:
         checkouts = [checkout for checkout in checkouts if checkout['path'] == only]
     with ThreadPoolExecutor(max_workers=8) as pool:
         result['sources'] = list(pool.map(lambda checkout: _describe(checkout, tooling, fallback, problem), checkouts))
     if not fallback:
-        # Name the repository after any checkout's manifest, else its folder.
+        # Name and group the repository after any checkout's manifest, else its folder.
         for source in result['sources']:
             if source['manifest'] and source['manifest']['kind'] == 'own':
-                result['name'] = manifests.load(source['path'])['name']
+                own = manifests.load(source['path'])
+                result['name'], result['group'] = own['name'], result['group'] or own['group']
                 break
     return result
 
