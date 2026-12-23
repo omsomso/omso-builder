@@ -396,6 +396,28 @@ class StepsFormTests(BuilderTestCase):
         manifest.unlink()
         self.assertEqual(groups(), ['Branch group'])
 
+    def test_only_repositories_that_can_be_built_are_added(self):
+        listed = self.config.read_text()
+        notes = self.repository('notes', {'notes.txt': 'n'})
+        folder = self.base / 'folder'
+        folder.mkdir()
+        for path, reason in ((notes, 'No omso-build.json'), (folder, 'Not a checkout')):
+            response = self.api(dict(operation='add_repository', path=str(path)), expect=2)
+            self.assertEqual(response['error']['code'], 'invalid_request')
+            self.assertIn(reason, response['error']['message'])
+        self.assertEqual(self.config.read_text(), listed)
+        # A manifest on one branch is enough, whichever checkout is chosen.
+        worktree = self.base / 'notes-branch'
+        git(notes, 'worktree', 'add', '-q', '-b', 'branch', str(worktree))
+        (worktree / 'omso-build.json').write_text(json.dumps(STEPS_MANIFEST))
+        response = self.api(dict(operation='add_repository', path=str(notes)))
+        self.assertEqual(response['repository'], dict(path=str(notes)))
+        # A listed repository stays when its manifest is gone.
+        (worktree / 'omso-build.json').unlink()
+        self.add(worktree)
+        self.assertEqual([item['path'] for item in json.loads(self.config.read_text())['repositories']],
+                         [str(self.root), str(notes)])
+
     def test_unregistered_and_relative_sources_are_rejected(self):
         other = self.repository('other', {'omso-build.json': STEPS_MANIFEST})
         response = self.api(dict(operation='plan', source_dir=str(other), products=['Demo']), expect=1)

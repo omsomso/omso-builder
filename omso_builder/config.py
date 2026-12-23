@@ -15,7 +15,7 @@ from pathlib import Path
 import tempfile
 
 from . import gitinfo
-from .manifest import valid_group
+from .manifest import FILENAME, valid_group
 
 DEFAULT_PATH = Path.home() / 'Library/Application Support/omso Builder/repositories.json'
 
@@ -53,13 +53,18 @@ def save(repositories):
 
 
 def add(folder, tooling=None):
-    """Register the repository containing folder (any of its checkouts). Its group is kept."""
+    """Register the repository containing folder (any of its checkouts). Its group is kept.
+
+    A new one needs an omso-build.json in at least one checkout, or it could build nothing.
+    """
     entry = dict(path=str(gitinfo.primary_checkout(folder)))
     if tooling:
         entry['tooling'] = str(Path(tooling).resolve())
     repositories = load()
     index = next((i for i, item in enumerate(repositories) if item['path'] == entry['path']), None)
     if index is None:
+        if not any((Path(item['path']) / FILENAME).is_file() for item in gitinfo.worktrees(entry['path'])):
+            raise LookupError(f'No {FILENAME} in any checkout of the repository.')
         repositories.append(entry)
     else:
         if 'group' in repositories[index]:

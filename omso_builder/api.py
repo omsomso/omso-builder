@@ -222,8 +222,10 @@ def handle(request, log=sys.stderr, staging_root=None):
     elif operation == 'add_repository':
         try:
             entry = config.add(_absolute(request, 'path'), _string(request, 'tooling', required=False))
+        except LookupError as error:
+            raise RequestError('invalid_request', str(error))
         except (ValueError, subprocess.SubprocessError, OSError):
-            raise RequestError('invalid_request', 'path must be a checkout of a Git repository.')
+            raise RequestError('invalid_request', 'Not a checkout of a Git repository.')
         result = dict(status='added', repository=entry)
     elif operation == 'remove_repository':
         try:

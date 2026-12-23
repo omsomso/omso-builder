@@ -129,10 +129,18 @@ struct Builder {
         return repositories
     }
 
-    func add(repository url: URL) throws {
-        struct Added: Decodable { struct Failure: Decodable { let message: String }; let ok: Bool; let error: Failure? }
+    /// Registers the folder's repository and returns its path in the list.
+    func add(repository url: URL) throws -> String {
+        struct Added: Decodable {
+            struct Failure: Decodable { let message: String }
+            struct Entry: Decodable { let path: String }
+            let ok: Bool; let error: Failure?; let repository: Entry?
+        }
         let response = try JSONDecoder().decode(Added.self, from: call(["api_version": 2, "operation": "add_repository", "path": url.path]))
-        guard response.ok else { throw Self.error(response.error?.message ?? "Could not add that folder.") }
+        guard response.ok, let entry = response.repository else {
+            throw Self.error(response.error?.message ?? "The folder could not be added.")
+        }
+        return entry.path
     }
 
     /// Log line when the folder moved to another commit or branch since it was last listed.
@@ -239,8 +247,8 @@ struct BuilderView: View {
                             ForEach(entries) { Text($0.name).tag($0.id) }
                         }.pickerStyle(.menu).labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Button("Add…") { addRepository() }.disabled(runner.running || checking)
-                        .help("Register another Git repository that has an omso-build.json")
+                    Button("Add…") { addRepositories() }.disabled(runner.running || checking)
+                        .help("Add Git repositories that have an omso-build.json; several can be chosen at once")
                 }
                 if let problem = repository?.problem {
                     Text(problem).font(.caption).foregroundStyle(.red)
@@ -424,19 +432,30 @@ struct BuilderView: View {
         }
     }
 
-    private func addRepository() {
+    private func addRepositories() {
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
-        panel.message = "Choose a checkout of a Git repository that has an omso-build.json."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try builder.add(repository: url)
-            loadSources { _ in
-                if let added = repositories.first(where: { url.path.hasPrefix($0.path) }),
-                   let entry = BuildEntry.find(added.path, in: entries) { entryID = entry.id }
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = true
+        panel.message = "Choose the folders of Git repositories that have an omso-build.json. "
+            + "Command-click to choose several."
+        panel.prompt = "Add"
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let folders = panel.urls, known = repositories, builder = builder
+        checking = true
+        runner.failure = false
+        runner.message = "Adding…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = AddedRepositories(folders: folders, known: known, register: builder.add)
+            DispatchQueue.main.async {
+                loadSources { loaded in
+                    checking = false
+                    if case .failure(let error) = loaded {
+                        runner.failure = true; runner.message = error.localizedDescription; return
+                    }
+                    if let path = result.shown, let entry = BuildEntry.find(path, in: entries) { entryID = entry.id }
+                    runner.failure = !result.refused.isEmpty
+                    runner.message = result.summary(repositories)
+                }
             }
-        } catch {
-            runner.failure = true; runner.message = error.localizedDescription
         }
     }
 
@@ -504,6 +523,7 @@ enum SelfTest {
         try BuildRunner.selfTest()
         try BuildRunner.queueSelfTest()
         BuildChoice.selfTest()
+        AddedRepositories.selfTest()
         precondition(!BuilderAppDelegate.quitsAfterLastWindow(busy: true), "Closing the window must not quit a running build")
         precondition(BuilderAppDelegate.quitsAfterLastWindow(busy: false))
         struct Listed: Decodable { let ok: Bool; let repositories: [[String: String]]? }

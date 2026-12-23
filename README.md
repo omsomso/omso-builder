@@ -33,8 +33,10 @@ build, test and install steps in an `omso-build.json` ([MANIFEST](docs/MANIFEST.
    It compiles **omso Builder.app** into `build/`, links it as
    `omso Builder.app` in this folder (drag it to the Dock if you like) and runs
    its self-test. It builds no products and installs nothing.
-2. Open **omso Builder.app**. Click **Add…** and choose any checkout of each
-   repository to register it (or use the API's `add_repository`).
+2. Open **omso Builder.app**. Click **Add…** and choose the repositories' folders;
+   Command-click to choose several at once. Any checkout of a repository will do, and
+   one of its checkouts needs an `omso-build.json`. The API's `add_repository` adds
+   one at a time.
 3. Pick the repository, then the branch under **Build from**, tick the products and
    click **Build & Install**. A group of repositories is one entry with all its
    products in one list (see [Groups](#groups)). **Preview** shows the commands without building.

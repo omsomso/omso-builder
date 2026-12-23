@@ -15,7 +15,7 @@ types are rejected. Responses have `ok`, `operation` and `status`, or
 | Operation | Fields | Result |
 | --- | --- | --- |
 | `repositories` | none | `repositories` (the registered list) and `config` (its file) |
-| `add_repository` | `path` (any checkout), optional `tooling` | `status: "added"`; registers the repository's primary checkout |
+| `add_repository` | `path` (any checkout), optional `tooling` | `status: "added"`; registers the repository's primary checkout as `repository`. A new repository needs an `omso-build.json` in at least one checkout |
 | `remove_repository` | `path` (the registered path) | `status: "removed"` |
 | `group_repository` | `path` (the registered path), optional `group` | Sets this machine's group name: `status: "grouped"`. Without `group`, removes it: `"ungrouped"`. `repository` is its entry in the list |
 
